@@ -1,0 +1,59 @@
+# Side Door
+
+A private inbox where you give people a link instead of your phone number.
+
+> **Status: planning.** Nothing here works yet. This repository holds the project
+> layout, and the code will be added one stage at a time. The design has not been
+> independently reviewed, so don't rely on it for anything sensitive.
+
+## The idea
+
+Each person you want to hear from gets their own link. They open it in a browser,
+with nothing to install and no sign-up, and knock. You decide whether to let them in.
+When you're done, you shut that one link off and the rest keep working.
+
+## Planned for the first version
+
+- One link or QR code per person, which works once
+- Knock, then approve or decline
+- End-to-end encrypted text chat
+- Matching words both people can read aloud to check nobody is in the middle
+- Shut off, block and report
+- Disappearing messages and a panic wipe
+- Alerts that only say "New message"
+
+Left out on purpose: photos and files, group chats, public links, and "typing",
+"online" or "delivered" signs.
+
+## How it is meant to work
+
+- The guest's keys travel in the part of the link after the `#`, which browsers
+  don't send to a server.
+- All encryption goes through [vodozemac](https://github.com/matrix-org/vodozemac),
+  the Matrix project's library. Side Door adds no encryption of its own.
+- The relay only holds locked messages. It deletes them once they are delivered,
+  or after 7 days at most.
+
+## What it won't be able to promise
+
+- Someone who broke into the host of the guest's web page could serve a bad copy.
+- The other person can always copy or photograph a message.
+- While you're connected, the server can still see internet addresses and timing,
+  even though it is designed not to store them.
+
+## Layout
+
+| Folder | What goes there |
+| --- | --- |
+| [`core/`](core/) | Rust: keys, locking and opening, shared by both ends |
+| [`relay/`](relay/) | Rust: the server that holds locked messages |
+| [`alerts/`](alerts/) | Rust: the helper that sends phone alerts |
+| [`guest/`](guest/) | TypeScript: the guest's web page |
+| [`app/`](app/) | Expo and TypeScript: the owner's iPhone app |
+| [`desk/`](desk/) | A test-only owner screen for a desktop browser |
+| [`checks/`](checks/) | Scripts that test and attack everything above |
+| [`docs/`](docs/) | Design notes and the list of what the server keeps |
+
+## License
+
+No license has been chosen yet, so all rights are reserved for now.

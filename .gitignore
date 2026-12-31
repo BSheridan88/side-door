@@ -1,0 +1,34 @@
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+credentials.json
+
+# Rust
+target/
+
+# Node, web and Expo
+node_modules/
+dist/
+.expo/
+/app/ios/
+/app/android/
+*.log
+
+# Local databases
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+
+# Editors and local settings
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
