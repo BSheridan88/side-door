@@ -21,7 +21,12 @@ Once it's approved, pin that exact version and list it below.
 | openmls_basic_credential | 0.7.0 | Same | Signing keys |
 | [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) | 0.2.131 | The wasm-bindgen project | The web version |
 | wasm-bindgen-cli | 0.2.131 | Same | A tool, not part of the app. Joins the web version to a page |
+| [axum](https://github.com/tokio-rs/axum) | 0.8.9 | The Tokio project | The relay: takes web requests |
+| [tokio](https://github.com/tokio-rs/tokio) | 1.55.0 | The Tokio project | The relay: many connections at once |
+| [rusqlite](https://github.com/rusqlite/rusqlite) | 0.44.0 | The rusqlite project | The relay: its database, SQLite included |
+| [sha2](https://github.com/RustCrypto/hashes) | 0.11.3 | RustCrypto | The relay: fingerprints |
 
-Approved on 2026-12-31. These bring in others, and `core/Cargo.lock` fixes the exact
+The relay's four were approved on 2027-01-01 and aren't in use yet. The rest were
+approved on 2026-12-31. These bring in others, and `core/Cargo.lock` fixes the exact
 version of every one. New versions wait a week before they're used here, unless they
 fix a security problem.
