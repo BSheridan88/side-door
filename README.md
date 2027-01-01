@@ -2,8 +2,8 @@
 
 A private inbox where you give people a link instead of your phone number.
 
-> **Status: early building.** There's nothing to use yet. The first piece of the lock
-> core is here, and the rest will be added one stage at a time. The design has not been
+> **Status: early building.** There's nothing to use yet. The lock core and the relay's
+> storage are here, and the rest will be added one stage at a time. The design has not been
 > independently reviewed, so don't rely on it for anything sensitive.
 
 ## The idea

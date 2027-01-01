@@ -32,6 +32,23 @@ jobs:
           cargo build --locked --lib --target wasm32-unknown-unknown
           cargo build --locked --lib --target aarch64-apple-ios
 
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Plain git instead of a ready-made action, so no outside package is used.
+      - name: Get the code
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Install the pinned Rust
+        working-directory: relay
+        run: rustup toolchain install
+      - name: Test the relay
+        working-directory: relay
+        run: cargo test --locked
+
   web:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

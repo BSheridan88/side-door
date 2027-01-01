@@ -1,0 +1,14 @@
+[package]
+name = "side-door-relay"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Holds locked messages for Side Door until they're delivered"
+
+# Every package here needs the owner's yes first. See ../PACKAGES.md.
+[dependencies]
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+sha2 = { version = "=0.11.3", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
