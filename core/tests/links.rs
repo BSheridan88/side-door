@@ -32,17 +32,17 @@ fn a_link_only_opens_with_its_own_keys() {
     let owner = Invite::new().unwrap();
     // A lying relay hands out keys it made itself.
     let liar = Invite::new().unwrap();
-    assert_eq!(link(&owner).start(liar.keys()).err(), Some(Error::Refused));
+    assert_eq!(link(&owner).knock(liar.keys(), "Sam", "hello").err(), Some(Error::Refused));
     // Or keeps the real ones but changes them a little.
     for i in 1..owner.keys().len() {
         let mut bad = owner.keys().to_vec();
         bad[i] ^= 1;
-        assert_eq!(link(&owner).start(&bad).err(), Some(Error::Refused), "byte {i}");
+        assert_eq!(link(&owner).knock(&bad, "Sam", "hello").err(), Some(Error::Refused), "byte {i}");
     }
-    assert!(link(&owner).start(&[]).is_err());
-    assert!(link(&owner).start(&owner.keys()[..100]).is_err());
-    assert!(link(&owner).start(&[owner.keys(), &[0]].concat()).is_err());
-    assert!(link(&owner).start(owner.keys()).is_ok());
+    assert!(link(&owner).knock(&[], "Sam", "hello").is_err());
+    assert!(link(&owner).knock(&owner.keys()[..100], "Sam", "hello").is_err());
+    assert!(link(&owner).knock(&[owner.keys(), &[0]].concat(), "Sam", "hello").is_err());
+    assert!(link(&owner).knock(owner.keys(), "Sam", "hello").is_ok());
 }
 
 #[test]
@@ -54,32 +54,33 @@ fn a_link_with_another_door_is_refused() {
     let mixed = format!("{SITE}/#1.{door}.{print}");
     let mixed = Link::read(&mixed).unwrap();
     assert_eq!(mixed.door(), b.door());
-    assert_eq!(mixed.start(a.keys()).err(), Some(Error::Refused));
-    assert_eq!(mixed.start(b.keys()).err(), Some(Error::Refused));
+    assert_eq!(mixed.knock(a.keys(), "Sam", "hello").err(), Some(Error::Refused));
+    assert_eq!(mixed.knock(b.keys(), "Sam", "hello").err(), Some(Error::Refused));
 }
 
 #[test]
 fn a_link_works_once() {
     let mut owner = Invite::new().unwrap();
-    let (_, first) = link(&owner).start(owner.keys()).unwrap();
-    let (_, second) = link(&owner).start(owner.keys()).unwrap();
-    assert!(owner.join(&first).is_ok());
-    assert_eq!(owner.join(&second).err(), Some(Error::Refused));
-    assert_eq!(owner.join(&first).err(), Some(Error::Refused));
+    let (_, first) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
+    let (_, second) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
+    assert!(owner.open(&first).is_ok());
+    assert_eq!(owner.open(&second).err(), Some(Error::Refused));
+    assert_eq!(owner.open(&first).err(), Some(Error::Refused));
 }
 
 #[test]
 fn a_bad_knock_does_not_use_up_the_link() {
     let mut owner = Invite::new().unwrap();
-    let (mut guest, knock) = link(&owner).start(owner.keys()).unwrap();
+    let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
     for i in (1..knock.len()).step_by(41) {
         let mut bad = knock.clone();
         bad[i] ^= 1;
-        assert!(owner.join(&bad).is_err(), "changed byte {i} was accepted");
+        assert!(owner.open(&bad).is_err(), "changed byte {i} was accepted");
     }
-    assert!(owner.join(&knock[..200]).is_err());
-    let mut chat = owner.join(&knock).expect("the real knock still works");
-    let hello = guest.lock(b"hi").unwrap();
+    assert!(owner.open(&knock[..200]).is_err());
+    let knock = owner.open(&knock).expect("the real knock still works");
+    let (mut chat, answer) = knock.approve().unwrap();
+    let hello = guest.open(&answer).unwrap().lock(b"hi").unwrap();
     assert_eq!(chat.open(&hello).unwrap(), b"hi");
 }
 

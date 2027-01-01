@@ -9,10 +9,12 @@ Done so far:
 - a small interface for starting a chat, and locking and opening messages
 - a version number in every chat, with other versions refused
 - links that work once, with fresh keys and a fingerprint the guest checks
+- knocking with a name and first message, and being let in or turned away
 
 Keys are only kept in memory for now.
 
 - `src/lib.rs` is the interface. Everything else uses only this.
+- `src/inside.rs` is what goes inside a locked message.
 - `src/link.rs` is what a link says, and `src/text.rs` is how it's spelled.
 - `src/mls.rs` is the only file that touches the encryption library.
 - `tests/` says what the rest of the project may rely on.

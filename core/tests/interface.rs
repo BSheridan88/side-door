@@ -10,8 +10,9 @@ fn link(owner: &Invite) -> Link {
 
 fn pair() -> (Chat, Chat) {
     let mut owner = Invite::new().unwrap();
-    let (guest, knock) = link(&owner).start(owner.keys()).unwrap();
-    (owner.join(&knock).unwrap(), guest)
+    let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
+    let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    (owner, guest.open(&answer).unwrap())
 }
 
 #[test]
@@ -35,10 +36,11 @@ fn every_chat_has_a_version() {
 
 #[test]
 fn everything_sent_starts_with_the_version() {
-    let owner = Invite::new().unwrap();
-    let (mut guest, knock) = link(&owner).start(owner.keys()).unwrap();
-    let message = guest.lock(b"hi").unwrap();
-    for sent in [owner.keys(), &knock, &message] {
+    let mut owner = Invite::new().unwrap();
+    let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
+    let (_, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    let message = guest.open(&answer).unwrap().lock(b"hi").unwrap();
+    for sent in [owner.keys(), &knock, &answer, &message] {
         assert_eq!(sent[0], CHAT_VERSION);
     }
 }
@@ -48,7 +50,7 @@ fn other_versions_are_refused() {
     let (mut owner, mut guest) = pair();
     let good = guest.lock(b"hi").unwrap();
     let mut stranger = Invite::new().unwrap();
-    let (_, knock) = link(&stranger).start(stranger.keys()).unwrap();
+    let (_, knock) = link(&stranger).knock(stranger.keys(), "Sam", "hello").unwrap();
     for version in (0..=255u8).filter(|v| *v != CHAT_VERSION) {
         let mut bad = good.clone();
         bad[0] = version;
@@ -56,10 +58,10 @@ fn other_versions_are_refused() {
     }
     let mut bad = stranger.keys().to_vec();
     bad[0] = CHAT_VERSION + 1;
-    assert_eq!(link(&stranger).start(&bad).err(), Some(Error::WrongVersion));
+    assert_eq!(link(&stranger).knock(&bad, "Sam", "hello").err(), Some(Error::WrongVersion));
     let mut bad = knock.clone();
     bad[0] = CHAT_VERSION + 1;
-    assert_eq!(stranger.join(&bad).err(), Some(Error::WrongVersion));
+    assert_eq!(stranger.open(&bad).err(), Some(Error::WrongVersion));
     // The chat still works afterwards.
     assert_eq!(owner.open(&good).unwrap(), b"hi");
 }
@@ -67,8 +69,8 @@ fn other_versions_are_refused() {
 #[test]
 fn a_knock_for_someone_else_is_refused() {
     let owner = Invite::new().unwrap();
-    let (_, knock) = link(&owner).start(owner.keys()).unwrap();
-    assert_eq!(Invite::new().unwrap().join(&knock).err(), Some(Error::Refused));
+    let (_, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
+    assert_eq!(Invite::new().unwrap().open(&knock).err(), Some(Error::Refused));
 }
 
 #[test]
@@ -100,8 +102,8 @@ fn broken_input_gives_an_error_not_a_crash() {
     let junk = [&[CHAT_VERSION][..], &[0xff; 4000]].concat();
     assert!(owner.open(&junk).is_err());
     let mut other = Invite::new().unwrap();
-    assert!(link(&other).start(&junk).is_err());
-    assert!(other.join(&junk).is_err());
+    assert!(link(&other).knock(&junk, "Sam", "hello").is_err());
+    assert!(other.open(&junk).is_err());
     assert_eq!(owner.open(&good).unwrap(), b"hi");
 }
 

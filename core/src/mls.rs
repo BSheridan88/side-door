@@ -90,23 +90,34 @@ impl Device {
         Ok((Chat { device: self, group }, knock))
     }
 
-    /// Gives the keys back when the knock is no good.
-    pub fn join(self, id: &[u8], knock: &[u8]) -> Result<Chat, (Self, Error)> {
+    /// Opens a knock, then lets `check` look at the chat before the one-time
+    /// key is used up. Gives the keys back when either says no.
+    pub fn join<T>(
+        self,
+        id: &[u8],
+        knock: &[u8],
+        check: impl FnOnce(&mut Chat) -> Result<T, Error>,
+    ) -> Result<(Chat, T), (Self, Error)> {
         // The library throws the one-time key away before it knows whether the
         // knock is good, so junk could use up a link. Keep a copy to put back.
         let keys = self.library.storage().values.read().map(|values| values.clone()).ok();
         let Some(keys) = keys else {
             return Err((self, Error::Failed));
         };
-        match self.open_knock(id, knock) {
-            Ok(group) => Ok(Chat { device: self, group }),
-            Err(error) => {
-                if let Ok(mut values) = self.library.storage().values.write() {
-                    *values = keys;
+        let (device, error) = match self.open_knock(id, knock) {
+            Ok(group) => {
+                let mut chat = Chat { device: self, group };
+                match check(&mut chat) {
+                    Ok(found) => return Ok((chat, found)),
+                    Err(error) => (chat.device, error),
                 }
-                Err((self, error))
             }
+            Err(error) => (self, error),
+        };
+        if let Ok(mut values) = device.library.storage().values.write() {
+            *values = keys;
         }
+        Err((device, error))
     }
 
     fn open_knock(&self, id: &[u8], knock: &[u8]) -> Result<MlsGroup, Error> {
@@ -147,6 +158,13 @@ pub struct Chat {
 impl Chat {
     pub fn id(&self) -> &[u8] {
         self.group.group_id().as_slice()
+    }
+
+    /// This side's public signing key, then the other side's.
+    pub fn sides(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let me = self.group.own_leaf_index();
+        let them = self.group.members().find(|m| m.index != me).ok_or(Error::Failed)?;
+        Ok((self.device.signer.public().to_vec(), them.signature_key))
     }
 
     pub fn lock(&mut self, text: &[u8]) -> Result<Vec<u8>, Error> {
@@ -238,7 +256,7 @@ mod tests {
         let keys = owner.public_keys_for(Lifetime::init(now() - DAY, now() + 2)).unwrap();
         let (_, knock) = Device::new().unwrap().start(ID, &keys).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
-        assert!(owner.join(ID, &knock).is_ok());
+        assert!(owner.join(ID, &knock, |_| Ok(())).is_ok());
     }
 
     #[test]
@@ -257,9 +275,9 @@ mod tests {
         let owner = Device::new().unwrap();
         let keys = owner.public_keys().unwrap();
         let (_, knock) = Device::new().unwrap().start(ID, &keys).unwrap();
-        let (owner, error) = owner.join(b"another chat", &knock).err().unwrap();
+        let (owner, error) = owner.join(b"another chat", &knock, |_| Ok(())).err().unwrap();
         assert_eq!(error, Error::Refused);
-        assert!(owner.join(ID, &knock).is_ok());
+        assert!(owner.join(ID, &knock, |_| Ok(())).is_ok());
     }
 
     #[test]

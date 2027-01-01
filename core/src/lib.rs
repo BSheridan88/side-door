@@ -4,21 +4,28 @@
 //! interface. The encryption library behind it is only ever named in `mls.rs`,
 //! so it can be replaced without touching the rest.
 //!
-//! Not finished, and not safe to rely on yet. Still to come: what goes inside
-//! a knock, message numbers, one size for everything, matching words,
+//! Not finished, and not safe to rely on yet. Still to come: message
+//! numbers, one size for everything, matching words,
 //! timers and safe saving.
 
+mod inside;
 mod link;
 mod mls;
 mod text;
 
 use std::fmt;
 
+use inside::Between;
 use link::{Door, Fingerprint};
 
 /// The rules a chat follows: which encryption, which settings, which layout.
 /// Any change that an older copy couldn't read needs a new number.
 pub const CHAT_VERSION: u8 = 1;
+
+/// The longest name a guest can knock with, in bytes.
+pub const MAX_NAME: usize = 100;
+/// The longest first message, in bytes. Roughly 500 words.
+pub const MAX_TEXT: usize = 3000;
 
 /// Why something didn't work. Says nothing about keys or text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +37,10 @@ pub enum Error {
     Broken,
     /// Changed, repeated, or meant for another chat.
     Refused,
+    /// The name or message is over its limit.
+    TooLong,
+    /// The name is empty, or has characters that could fool whoever reads it.
+    BadName,
     /// Something went wrong on this device.
     Failed,
 }
@@ -40,6 +51,8 @@ impl fmt::Display for Error {
             Error::WrongVersion => "wrong version",
             Error::Broken => "broken",
             Error::Refused => "refused",
+            Error::TooLong => "too long",
+            Error::BadName => "bad name",
             Error::Failed => "failed",
         })
     }
@@ -83,17 +96,51 @@ impl Invite {
         link::write(site, &self.door, &self.print)
     }
 
-    /// Opens a knock. A bad one changes nothing. A good one uses the link up.
-    pub fn join(&mut self, knock: &[u8]) -> Result<Chat, Error> {
-        let knock = unstamp(knock)?;
+    /// Opens a knock. A bad one changes nothing. A good one uses the link up,
+    /// whether or not the guest is then let in.
+    pub fn open(&mut self, knock: &[u8]) -> Result<Knock, Error> {
+        let (start, first) = split(unstamp(knock)?)?;
+        let door = self.door;
         let device = self.device.take().ok_or(Error::Refused)?;
-        match device.join(&chat_id(&self.door), knock) {
-            Ok(chat) => Ok(Chat(chat)),
+        let opened = device.join(&chat_id(&door), start, |chat| {
+            let bytes = chat.open(first)?;
+            inside::read_knock(&between(chat, door)?.1, &bytes)
+        });
+        match opened {
+            Ok((chat, (name, text))) => Ok(Knock { chat, door, name, text }),
             Err((device, error)) => {
                 self.device = Some(device);
                 Err(error)
             }
         }
+    }
+}
+
+/// Someone at the door. Drop this to turn them away.
+pub struct Knock {
+    chat: mls::Chat,
+    door: Door,
+    name: String,
+    text: String,
+}
+
+impl Knock {
+    /// What the guest calls themselves. Nobody has checked it. Show it as
+    /// plain text only.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Their first message. Show it as plain text only.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Lets the guest in. Returns the chat and the answer to send.
+    pub fn approve(mut self) -> Result<(Chat, Vec<u8>), Error> {
+        let (sent, _) = between(&self.chat, self.door)?;
+        let answer = self.chat.lock(&inside::come_in(&sent))?;
+        Ok((Chat(self.chat), stamp(answer)))
     }
 }
 
@@ -114,15 +161,35 @@ impl Link {
         self.door
     }
 
-    /// Starts a chat with the keys the relay handed over, if they're the ones
-    /// the link promised. Returns the chat and the knock to send.
-    pub fn start(&self, keys: &[u8]) -> Result<(Chat, Vec<u8>), Error> {
+    /// Knocks, using the keys the relay handed over, if they're the ones the
+    /// link promised. Returns the guest's side and the knock to send.
+    pub fn knock(&self, keys: &[u8], name: &str, text: &str) -> Result<(Waiting, Vec<u8>), Error> {
         let owner = unstamp(keys)?;
         if link::fingerprint(&self.door, keys)? != self.print {
             return Err(Error::Refused);
         }
-        let (chat, knock) = mls::Device::new()?.start(&chat_id(&self.door), owner)?;
-        Ok((Chat(chat), stamp(knock)))
+        let (mut chat, start) = mls::Device::new()?.start(&chat_id(&self.door), owner)?;
+        let (sent, _) = between(&chat, self.door)?;
+        let first = chat.lock(&inside::knock(&sent, name, text)?)?;
+        let knock = stamp(join(&start, &first));
+        Ok((Waiting { chat: Some(chat), door: self.door }, knock))
+    }
+}
+
+/// A guest who has knocked. They can't write more until they're let in.
+pub struct Waiting {
+    chat: Option<mls::Chat>,
+    door: Door,
+}
+
+impl Waiting {
+    /// Opens the owner's answer. Anything that isn't a yes changes nothing.
+    pub fn open(&mut self, answer: &[u8]) -> Result<Chat, Error> {
+        let answer = unstamp(answer)?;
+        let chat = self.chat.as_mut().ok_or(Error::Refused)?;
+        let bytes = chat.open(answer)?;
+        inside::read_come_in(&between(chat, self.door)?.1, &bytes)?;
+        self.chat.take().map(Chat).ok_or(Error::Failed)
     }
 }
 
@@ -137,12 +204,12 @@ impl Chat {
 
     /// Locks a message for the other side.
     pub fn lock(&mut self, text: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.lock(text).map(stamp)
+        self.0.lock(&inside::text(text)).map(stamp)
     }
 
     /// Opens a message from the other side. Each one opens once.
     pub fn open(&mut self, locked: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.open(unstamp(locked)?)
+        inside::read_text(&self.0.open(unstamp(locked)?)?)
     }
 }
 
@@ -150,6 +217,16 @@ impl Chat {
 impl fmt::Debug for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Invite")
+    }
+}
+impl fmt::Debug for Knock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Knock")
+    }
+}
+impl fmt::Debug for Waiting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Waiting")
     }
 }
 impl fmt::Debug for Link {
@@ -181,5 +258,91 @@ fn unstamp(bytes: &[u8]) -> Result<&[u8], Error> {
         None => Err(Error::Broken),
         Some((&CHAT_VERSION, rest)) => Ok(rest),
         Some(_) => Err(Error::WrongVersion),
+    }
+}
+
+/// Who's who: first for what this side sends, then for what it gets.
+fn between(chat: &mls::Chat, door: Door) -> Result<(Between, Between), Error> {
+    let (me, them) = chat.sides()?;
+    let sent = Between { door, from: me.clone(), to: them.clone() };
+    Ok((sent, Between { door, from: them, to: me }))
+}
+
+/// A knock is two pieces: the start of the chat, and the first message.
+fn join(start: &[u8], first: &[u8]) -> Vec<u8> {
+    [&(start.len() as u32).to_be_bytes(), start, first].concat()
+}
+
+fn split(knock: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    let (length, rest) = knock.split_first_chunk().ok_or(Error::Broken)?;
+    rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or(Error::Broken)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A knock from a changed app: properly locked, with anything inside.
+    fn forged(owner: &Invite, inside: impl FnOnce(Between) -> Vec<u8>) -> Vec<u8> {
+        let keys = unstamp(owner.keys()).unwrap();
+        let (mut chat, start) =
+            mls::Device::new().unwrap().start(&chat_id(&owner.door), keys).unwrap();
+        let sent = between(&chat, owner.door).unwrap().0;
+        let first = chat.lock(&inside(sent)).unwrap();
+        stamp(join(&start, &first))
+    }
+
+    #[test]
+    fn a_knock_with_the_wrong_door_or_keys_inside_is_refused() {
+        let mut owner = Invite::new().unwrap();
+        let good = |b: &Between| inside::knock(b, "Sam", "hi").unwrap();
+        let swap = |b: Between| Between { from: b.to, to: b.from, door: b.door };
+        let bad = [
+            forged(&owner, |b| good(&Between { door: [7; 16], ..b })),
+            forged(&owner, |b| good(&Between { from: vec![7; 32], ..b })),
+            forged(&owner, |b| good(&Between { to: vec![7; 32], ..b })),
+            forged(&owner, |b| good(&swap(b))),
+            forged(&owner, |b| inside::come_in(&b)),
+            forged(&owner, |_| inside::text(b"hi")),
+            forged(&owner, |_| Vec::new()),
+            forged(&owner, |b| good(&b)[..81].to_vec()),
+            // The name claims to be longer than what's there.
+            forged(&owner, |b| good(&b)[..83].to_vec()),
+            // Not text at all.
+            forged(&owner, |b| [&good(&b)[..], &[0xff]].concat()),
+            // A name the guest's own app would have refused.
+            forged(&owner, |b| {
+                let mut bytes = good(&b);
+                bytes[82] = b'\n';
+                bytes
+            }),
+            forged(&owner, |b| [good(&b), vec![b'x'; MAX_TEXT]].concat()),
+        ];
+        for (i, knock) in bad.iter().enumerate() {
+            assert_eq!(owner.open(knock).err(), Some(Error::Refused), "case {i}");
+        }
+        // None of that used the link up.
+        let real = forged(&owner, |b| good(&b));
+        assert_eq!(owner.open(&real).unwrap().name(), "Sam");
+    }
+
+    #[test]
+    fn a_yes_with_the_wrong_door_or_keys_inside_is_refused() {
+        let mut owner = Invite::new().unwrap();
+        let link = Link { door: owner.door, print: owner.print };
+        let (mut guest, knock) = link.knock(owner.keys(), "Sam", "hi").unwrap();
+        let mut chat = owner.open(&knock).unwrap().chat;
+        let sent = between(&chat, owner.door).unwrap().0;
+        for wrong in [
+            inside::come_in(&Between { door: [7; 16], ..sent.clone() }),
+            inside::come_in(&Between { from: sent.to.clone(), to: sent.from.clone(), door: sent.door }),
+            [inside::come_in(&sent), vec![0]].concat(),
+            inside::knock(&sent, "Sam", "hi").unwrap(),
+        ] {
+            let answer = stamp(chat.lock(&wrong).unwrap());
+            assert_eq!(guest.open(&answer).err(), Some(Error::Refused));
+        }
+        let answer = stamp(chat.lock(&inside::come_in(&sent)).unwrap());
+        assert!(guest.open(&answer).is_ok());
     }
 }
