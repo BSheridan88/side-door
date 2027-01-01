@@ -3,12 +3,14 @@
 //! It can't open a box. It keeps no addresses, times, names or text, and on disk
 //! every door and pass key is only a fingerprint.
 //!
-//! Not finished. So far this is only the storage, with no way to reach it.
+//! Not finished. It only answers this computer, and nothing slows a flood yet.
 
+mod requests;
 mod store;
 
 use std::fmt;
 
+pub use requests::{serve, today};
 pub use store::{Print, Store, Waiting, WaitingBox};
 
 /// A mailbox. The lock core picks it at random.

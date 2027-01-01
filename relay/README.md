@@ -2,7 +2,8 @@
 
 The server, in Rust. It holds locked messages until they are delivered, for 7 days at most.
 
-**Not finished.** So far this is only the storage. Nothing can reach it over a network yet.
+**Not finished.** It only answers the computer it runs on, and nothing slows a flood yet.
+Don't put it online.
 
 Done so far:
 
@@ -10,7 +11,9 @@ Done so far:
 - boxes: left, collected in order, and deleted once the reader confirms them
 - limits: one box size, 200 waiting boxes for each side, and a cap on the whole file
 - sweeping: boxes after 7 days, and doors nothing has been sent through for 90 days
-- erasing: deleted boxes are wiped from the database, and its log is emptied
+- erasing: deleted boxes are wiped from the database, and its log is emptied twice a minute
+- requests: make, keys, knock, reopen, approve, send, collect, confirm and close
+- one answer for every dead door, whether it's used, expired, shut off or made up
 
 What it keeps on disk:
 
@@ -25,6 +28,10 @@ copies that no program can reach.
 
 - `src/lib.rs` has the limits and the errors.
 - `src/store.rs` is the storage.
+- `src/requests.rs` is how the app and the guest page reach it, and what each request
+  looks like.
+- `src/main.rs` is the program.
 - `tests/` says what the rest of the project may rely on.
 
-Run the tests with `cargo test --locked`.
+Run the tests with `cargo test --locked`, and the relay with
+`cargo run --locked -- relay.db`. Nothing it prints says who asked, or for what.

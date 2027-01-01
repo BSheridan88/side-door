@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use side_door_relay::{Door, Pass, Store, BOX};
+use side_door_relay::{today, Door, Pass, Store, BOX};
 
 pub const DOOR: Door = [1; 16];
 pub const OWNER: Pass = [2; 32];
@@ -33,6 +33,11 @@ impl Folder {
 
     pub fn open(&self) -> Store {
         Store::open(&self.file(), ROOMY, TODAY).unwrap()
+    }
+
+    /// Open on the real date, which is what the running relay goes by.
+    pub fn now(&self) -> Store {
+        Store::open(&self.file(), ROOMY, today()).unwrap()
     }
 
     /// Everything in every file here.

@@ -26,7 +26,6 @@ Once it's approved, pin that exact version and list it below.
 | [rusqlite](https://github.com/rusqlite/rusqlite) | 0.44.0 | The rusqlite project | The relay: its database, SQLite included |
 | [sha2](https://github.com/RustCrypto/hashes) | 0.11.3 | RustCrypto | The relay: fingerprints |
 
-The relay's four were approved on 2027-01-01, and axum and tokio aren't in use yet. The
-rest were approved on 2026-12-31. These bring in others, and `core/Cargo.lock` and
+The relay's four were approved on 2027-01-01. The rest were approved on 2026-12-31. These bring in others, and `core/Cargo.lock` and
 `relay/Cargo.lock` fix the exact version of every one. New versions wait a week before they're used here, unless they
 fix a security problem.
