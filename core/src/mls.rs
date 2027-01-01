@@ -420,7 +420,11 @@ mod tests {
         let owner = Device::new().unwrap();
         let keys = owner.public_keys_for(Lifetime::init(now() - DAY, now() + 2)).unwrap();
         let (_, knock) = Device::new().unwrap().start(ID, &keys).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        // Watches the clock, because the web version can't sleep.
+        let end = now() + 3;
+        while now() < end {
+            std::hint::spin_loop();
+        }
         assert!(owner.join(ID, &knock, |_| Ok(())).is_ok());
     }
 

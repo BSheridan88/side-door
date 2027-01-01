@@ -30,4 +30,5 @@ the app's job.
 - `src/mls.rs` is the only file that touches the encryption library.
 - `tests/` says what the rest of the project may rely on.
 
-Run the tests with `cargo test --locked`.
+Run the tests with `cargo test --locked`, and the same ones in a real browser with
+`../checks/web-tests.py firefox`.
