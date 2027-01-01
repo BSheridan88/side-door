@@ -46,6 +46,11 @@ pub const DAY: u64 = 24 * 60 * 60;
 pub const MIN_TIMER: u32 = 60;
 pub const MAX_TIMER: u32 = 30 * DAY as u32;
 
+/// Proves to the relay which side of a door is asking. Each side makes its own,
+/// new for every link. Send it only to the relay, inside the request, and never
+/// in a web address. It opens no messages.
+pub type PassKey = [u8; 32];
+
 /// Why something didn't work. Says nothing about keys or text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -93,6 +98,7 @@ pub struct Invite {
     /// Gone once someone has been let in, so a link works once.
     device: Option<mls::Device>,
     door: Door,
+    pass: PassKey,
     keys: Vec<u8>,
     print: Fingerprint,
 }
@@ -104,12 +110,18 @@ impl Invite {
         let door = mls::random()?;
         let keys = stamp(device.public_keys()?);
         let print = link::fingerprint(&door, &keys)?;
-        Ok(Invite { device: Some(device), door, keys, print })
+        Ok(Invite { device: Some(device), door, pass: mls::random()?, keys, print })
     }
 
     /// The mailbox on the relay.
     pub fn door(&self) -> Door {
         self.door
+    }
+
+    /// Shows the relay that this door is the owner's. Anyone who has it can let
+    /// people in or shut the link off. Only the relay gets it.
+    pub fn pass(&self) -> PassKey {
+        self.pass
     }
 
     /// Public keys for the relay to hold until someone knocks. They can't open
@@ -124,6 +136,7 @@ impl Invite {
         let mut out = Out::default();
         self.device.as_ref().ok_or(Error::Refused)?.write(&mut out)?;
         out.bytes(&self.door);
+        out.bytes(&self.pass);
         out.bytes(&self.keys);
         out.bytes(&self.print);
         save::lock(Kind::Invite, key, &out)
@@ -133,9 +146,10 @@ impl Invite {
         let bytes = save::open(Kind::Invite, key, saved)?;
         let mut from = In(&bytes);
         let device = Some(mls::Device::read(&mut from)?);
-        let (door, keys, print) = (from.array()?, from.bytes()?.to_vec(), from.array()?);
+        let (door, pass) = (from.array()?, from.array()?);
+        let (keys, print) = (from.bytes()?.to_vec(), from.array()?);
         from.end()?;
-        Ok(Invite { device, door, keys, print })
+        Ok(Invite { device, door, pass, keys, print })
     }
 
     /// The link to give to one person. `site` is the guest page's address.
@@ -147,14 +161,14 @@ impl Invite {
     /// whether or not the guest is then let in.
     pub fn open(&mut self, knock: &[u8]) -> Result<Knock, Error> {
         let (start, first) = split(unstamp(knock)?)?;
-        let (door, print) = (self.door, self.print);
+        let (door, pass, print) = (self.door, self.pass, self.print);
         let device = self.device.take().ok_or(Error::Refused)?;
         let opened = device.join(&chat_id(&door), start, |chat| {
             let bytes = chat.open(first)?;
             inside::read_knock(&between(chat, door)?.1, inside::unpad(&bytes)?)
         });
         match opened {
-            Ok((chat, (name, text))) => Ok(Knock { chat, door, print, name, text }),
+            Ok((chat, (name, text))) => Ok(Knock { chat, door, pass, print, name, text }),
             Err((device, error)) => {
                 self.device = Some(device);
                 Err(error)
@@ -167,12 +181,23 @@ impl Invite {
 pub struct Knock {
     chat: mls::Chat,
     door: Door,
+    pass: PassKey,
     print: Fingerprint,
     name: String,
     text: String,
 }
 
 impl Knock {
+    /// The mailbox on the relay.
+    pub fn door(&self) -> Door {
+        self.door
+    }
+
+    /// Shows the relay that this is the door's owner. Only the relay gets it.
+    pub fn pass(&self) -> PassKey {
+        self.pass
+    }
+
     /// What the guest calls themselves. Nobody has checked it. Show it as
     /// plain text only.
     pub fn name(&self) -> &str {
@@ -188,13 +213,14 @@ impl Knock {
     /// in place of the knock, in one step.
     pub fn approve(self) -> Result<Chat, Error> {
         let (sent, _) = between(&self.chat, self.door)?;
-        Chat::new(self.chat, &self.print)?.answer(&inside::come_in(&sent))
+        Chat::new(self.chat, &self.print, self.pass)?.answer(&inside::come_in(&sent))
     }
 
     pub fn save(&self, key: &SaveKey) -> Result<Vec<u8>, Error> {
         let mut out = Out::default();
         self.chat.write(&mut out)?;
         out.bytes(&self.door);
+        out.bytes(&self.pass);
         out.bytes(&self.print);
         out.bytes(self.name.as_bytes());
         out.bytes(self.text.as_bytes());
@@ -205,10 +231,10 @@ impl Knock {
         let bytes = save::open(Kind::Knock, key, saved)?;
         let mut from = In(&bytes);
         let chat = mls::Chat::read(&mut from)?;
-        let (door, print) = (from.array()?, from.array()?);
+        let (door, pass, print) = (from.array()?, from.array()?, from.array()?);
         let (name, text) = (from.text()?.into(), from.text()?.into());
         from.end()?;
-        Ok(Knock { chat, door, print, name, text })
+        Ok(Knock { chat, door, pass, print, name, text })
     }
 }
 
@@ -245,6 +271,7 @@ impl Link {
         let waiting = Waiting {
             chat: Some(chat),
             door: self.door,
+            pass: mls::random()?,
             print: self.print,
             knock: knock.clone(),
         };
@@ -256,11 +283,22 @@ impl Link {
 pub struct Waiting {
     chat: Option<mls::Chat>,
     door: Door,
+    pass: PassKey,
     print: Fingerprint,
     knock: Vec<u8>,
 }
 
 impl Waiting {
+    /// The mailbox on the relay.
+    pub fn door(&self) -> Door {
+        self.door
+    }
+
+    /// Shows the relay that this is the guest who knocked. Only the relay gets it.
+    pub fn pass(&self) -> PassKey {
+        self.pass
+    }
+
     /// The same knock again, in case the first try didn't get through.
     pub fn knock(&self) -> &[u8] {
         &self.knock
@@ -270,6 +308,7 @@ impl Waiting {
         let mut out = Out::default();
         self.chat.as_ref().ok_or(Error::Refused)?.write(&mut out)?;
         out.bytes(&self.door);
+        out.bytes(&self.pass);
         out.bytes(&self.print);
         out.bytes(&self.knock);
         save::lock(Kind::Waiting, key, &out)
@@ -279,9 +318,10 @@ impl Waiting {
         let bytes = save::open(Kind::Waiting, key, saved)?;
         let mut from = In(&bytes);
         let chat = Some(mls::Chat::read(&mut from)?);
-        let (door, print, knock) = (from.array()?, from.array()?, from.bytes()?.to_vec());
+        let (door, pass, print) = (from.array()?, from.array()?, from.array()?);
+        let knock = from.bytes()?.to_vec();
         from.end()?;
-        Ok(Waiting { chat, door, print, knock })
+        Ok(Waiting { chat, door, pass, print, knock })
     }
 
     /// Opens the owner's answer. Anything that isn't a yes changes nothing.
@@ -290,7 +330,7 @@ impl Waiting {
         let chat = self.chat.as_mut().ok_or(Error::Refused)?;
         let bytes = chat.open(answer)?;
         inside::read_come_in(&between(chat, self.door)?.1, inside::unpad(&bytes)?)?;
-        Chat::new(self.chat.take().ok_or(Error::Failed)?, &self.print)
+        Chat::new(self.chat.take().ok_or(Error::Failed)?, &self.print, self.pass)
     }
 }
 

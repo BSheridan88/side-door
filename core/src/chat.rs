@@ -13,7 +13,7 @@ use crate::{
     save::{self, In, Kind, Out, SaveKey, Saved},
     stamp,
     timer::Setting,
-    unstamp, words, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS,
+    unstamp, words, Error, PassKey, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS,
 };
 
 /// Something from the other side.
@@ -48,6 +48,7 @@ impl fmt::Debug for Message {
 /// A chat between two people.
 pub struct Chat {
     chat: mls::Chat,
+    pass: PassKey,
     words: words::Words,
     timer: Setting,
     sent: u64,
@@ -63,13 +64,14 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub(crate) fn new(chat: mls::Chat, link: &Fingerprint) -> Result<Self, Error> {
+    pub(crate) fn new(chat: mls::Chat, link: &Fingerprint, pass: PassKey) -> Result<Self, Error> {
         let (me, them) = chat.sides()?;
         let guest = if chat.is_owner() { them } else { me };
         let guest = guest.try_into().or(Err(Error::Failed))?;
         let words = words::words(link, &guest, &chat.start_value()?)?;
         Ok(Chat {
             chat,
+            pass,
             words,
             timer: Setting::default(),
             sent: 0,
@@ -96,6 +98,7 @@ impl Chat {
     pub fn save(&self, key: &SaveKey) -> Result<Saved, Error> {
         let mut out = Out::default();
         self.chat.write(&mut out)?;
+        out.bytes(&self.pass);
         out.bytes(self.words.join(" ").as_bytes());
         out.bytes(&self.timer.write());
         out.number(self.sent);
@@ -121,6 +124,7 @@ impl Chat {
         let bytes = save::open(Kind::Chat, key, saved)?;
         let mut from = In(&bytes);
         let chat = mls::Chat::read(&mut from)?;
+        let pass = from.array()?;
         let words = words::read(from.text()?)?;
         let timer = Setting::read(&from.array()?)?;
         let sent = from.number()?;
@@ -137,7 +141,19 @@ impl Chat {
         }
         from.end()?;
         let ready = outbox.len();
-        Ok(Chat { chat, words, timer, sent, seen, since_keys, keys_from, outbox, ready, gone: 0 })
+        Ok(Chat {
+            chat,
+            pass,
+            words,
+            timer,
+            sent,
+            seen,
+            since_keys,
+            keys_from,
+            outbox,
+            ready,
+            gone: 0,
+        })
     }
 
     /// Say that a save is safely on disk, with its `mark`. Boxes in it may now
@@ -167,6 +183,11 @@ impl Chat {
     pub fn door(&self) -> Door {
         // The version comes first in the ID.
         self.chat.id().get(1..).and_then(|door| door.try_into().ok()).unwrap_or_default()
+    }
+
+    /// Shows the relay which side of the door this is. Only the relay gets it.
+    pub fn pass(&self) -> PassKey {
+        self.pass
     }
 
     /// Both people see the same six, in the same order, unless someone is

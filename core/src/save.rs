@@ -20,7 +20,7 @@ pub fn new_save_key() -> Result<SaveKey, Error> {
 
 /// The layout of a save. Separate from the chat version, because saves never
 /// leave the device.
-const SAVE_VERSION: u8 = 1;
+const SAVE_VERSION: u8 = 2;
 
 /// Part of the lock, so one kind of save can't pass for another.
 #[derive(Clone, Copy)]

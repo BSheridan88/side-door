@@ -14,6 +14,7 @@ Done so far:
 - one size for everything sent: 8,192 bytes
 - keys that change after 20 messages or a day, with the two sides taking turns
 - six matching words, to check that nobody is sitting between two people
+- pass keys, which show the relay which side of a door is asking
 - a timer for disappearing messages, sent inside the lock
 - saving, so a chat survives a restart or a crash, and nothing is sent before it's saved
 
