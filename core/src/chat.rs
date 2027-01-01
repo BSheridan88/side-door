@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{inside, link::Fingerprint, mls, words, stamp, unstamp, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS};
+use crate::{inside, link::Fingerprint, mls, stamp, timer::Setting, unstamp, words, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS};
 
 /// Something from the other side.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,9 @@ pub struct Message {
     pub number: u64,
     /// Seconds since 1970, by the sender's clock. It may be wrong.
     pub time: u64,
+    /// If set, delete the message this many seconds after it's first shown
+    /// here. See `Countdown`.
+    pub timer: Option<u32>,
     /// Show it as plain text only.
     pub text: String,
 }
@@ -34,6 +37,7 @@ impl fmt::Debug for Message {
 pub struct Chat {
     chat: mls::Chat,
     words: words::Words,
+    timer: Setting,
     sent: u64,
     seen: Seen,
     /// Messages either way since keys last changed, and when that was.
@@ -47,7 +51,15 @@ impl Chat {
         let guest = if chat.is_owner() { them } else { me };
         let guest = guest.try_into().or(Err(Error::Failed))?;
         let words = words::words(link, &guest, &chat.start_value()?)?;
-        Ok(Chat { chat, words, sent: 0, seen: Seen::default(), since_keys: 0, keys_from: None })
+        Ok(Chat {
+            chat,
+            words,
+            timer: Setting::default(),
+            sent: 0,
+            seen: Seen::default(),
+            since_keys: 0,
+            keys_from: None,
+        })
     }
 
     /// Both people see the same six, in the same order, unless someone is
@@ -68,6 +80,18 @@ impl Chat {
         self.seen.missing()
     }
 
+    /// How long messages last once read, in seconds, if the chat has a timer.
+    /// Opening a message can change this. Tell the user when it does.
+    pub fn timer(&self) -> Option<u32> {
+        self.timer.timer()
+    }
+
+    /// Sets the chat's timer, or turns it off. The other side learns of it
+    /// with the next message. Messages already sent keep the one they had.
+    pub fn set_timer(&mut self, timer: Option<u32>) -> Result<(), Error> {
+        self.timer.set(timer)
+    }
+
     /// Locks a message. `now` is seconds since 1970. Returns one or two boxes:
     /// send them in order, and never skip one.
     pub fn lock(&mut self, text: &str, now: u64) -> Result<Vec<Vec<u8>>, Error> {
@@ -83,7 +107,7 @@ impl Chat {
             self.keys_from = Some(now);
         }
         let number = self.sent + 1;
-        boxes.push(self.seal(&inside::text(number, now, text))?);
+        boxes.push(self.seal(&inside::text(number, now, self.timer, text))?);
         self.sent = number;
         self.since_keys = self.since_keys.saturating_add(1);
         Ok(boxes)
@@ -103,12 +127,14 @@ impl Chat {
                 self.keys_from = None;
                 Ok(Opened::NewKeys)
             }
-            inside::Inside::Text { number, time, text } => {
+            inside::Inside::Text { number, time, timer, text } => {
                 if !self.seen.add(number) {
                     return Err(Error::Refused);
                 }
                 self.since_keys = self.since_keys.saturating_add(1);
-                Ok(Opened::Text(Message { number, time, text: text.into() }))
+                self.timer.hear(timer, !self.chat.is_owner());
+                let timer = timer.timer();
+                Ok(Opened::Text(Message { number, time, timer, text: text.into() }))
             }
         }
     }
@@ -184,7 +210,32 @@ impl Seen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::pair;
+    use crate::{tests::pair, MAX_TIMER, MIN_TIMER};
+
+    /// A message that claims any timer at all.
+    fn with_timer(seconds: u32) -> Vec<u8> {
+        let mut bytes = inside::text(1, 0, Setting::default(), "hi");
+        bytes[17..21].copy_from_slice(&seconds.to_be_bytes());
+        bytes[21..25].copy_from_slice(&9u32.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_changed_app_cannot_take_the_timer_away_from_the_owner() {
+        let (mut owner, mut guest) = pair();
+        // The guest claims to have changed it as often as can be counted.
+        let mut bytes = with_timer(MAX_TIMER);
+        bytes[21..25].copy_from_slice(&u32::MAX.to_be_bytes());
+        let locked = guest.seal(&bytes).unwrap();
+        owner.open(&locked).unwrap();
+        guest.sent = 1;
+        owner.set_timer(Some(MIN_TIMER)).unwrap();
+        guest.timer = Setting::read(bytes[17..25].try_into().unwrap()).unwrap();
+        owner.open(&guest.lock("hi", 0).unwrap()[0]).unwrap();
+        assert_eq!(owner.timer(), Some(MIN_TIMER));
+        guest.open(&owner.lock("hi", 0).unwrap()[0]).unwrap();
+        assert_eq!(guest.timer(), Some(MIN_TIMER));
+    }
 
     #[test]
     fn numbers_are_tracked_in_any_order() {
@@ -210,10 +261,16 @@ mod tests {
         let (mut owner, mut guest) = pair();
         // Properly locked, with the wrong things inside.
         let mut bad = vec![
-            inside::text(0, 0, "number zero"),
-            inside::text(1, 0, &"z".repeat(MAX_TEXT + 1)),
-            inside::text(1, 0, "hi")[..10].to_vec(),
-            [&inside::text(1, 0, "")[..], &[0xff]].concat(),
+            inside::text(0, 0, Setting::default(), "number zero"),
+            inside::text(1, 0, Setting::default(), &"z".repeat(MAX_TEXT + 1)),
+            inside::text(1, 0, Setting::default(), "hi")[..10].to_vec(),
+            [&inside::text(1, 0, Setting::default(), "")[..], &[0xff]].concat(),
+            inside::text(1, 0, Setting::default(), "")[..24].to_vec(),
+            // Timers the other side's own app would have refused.
+            with_timer(1),
+            with_timer(MIN_TIMER - 1),
+            with_timer(MAX_TIMER + 1),
+            with_timer(u32::MAX),
             inside::new_keys(b"junk"),
             vec![],
             vec![99, 1, 2, 3],
@@ -225,13 +282,13 @@ mod tests {
             assert_eq!(owner.open(&locked).err(), Some(Error::Refused), "case {i}");
         }
         // Padding that isn't empty.
-        let mut bytes = inside::pad(&inside::text(1, 0, "hi"), BOX - 1 - mls::OVERHEAD).unwrap();
+        let mut bytes = inside::pad(&inside::text(1, 0, Setting::default(), "hi"), BOX - 1 - mls::OVERHEAD).unwrap();
         *bytes.last_mut().unwrap() = 1;
         let locked = stamp(guest.chat.lock(&bytes).unwrap());
         assert_eq!(owner.open(&locked).err(), Some(Error::Refused));
         // The chat still works, and nothing was counted.
         assert!(owner.open(&guest.lock("hi", 0).unwrap()[0]).is_ok());
-        assert_eq!(owner.missing(), 0);
+        assert_eq!((owner.missing(), owner.timer()), (0, None));
     }
 
     #[test]

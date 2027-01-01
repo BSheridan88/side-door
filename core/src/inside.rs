@@ -1,7 +1,7 @@
 //! What goes inside a locked message. The first byte says what kind it is, so
 //! one kind can never pass for another.
 
-use crate::{link::Door, Error, MAX_FIRST, MAX_NAME, MAX_TEXT};
+use crate::{link::Door, timer::Setting, Error, MAX_FIRST, MAX_NAME, MAX_TEXT};
 
 const KNOCK: u8 = 1;
 const COME_IN: u8 = 2;
@@ -58,8 +58,8 @@ pub fn read_come_in(between: &Between, bytes: &[u8]) -> Result<(), Error> {
     }
 }
 
-pub fn text(number: u64, time: u64, text: &str) -> Vec<u8> {
-    [&[TEXT], &number.to_be_bytes()[..], &time.to_be_bytes(), text.as_bytes()].concat()
+pub fn text(number: u64, time: u64, timer: Setting, text: &str) -> Vec<u8> {
+    [&[TEXT], &number.to_be_bytes()[..], &time.to_be_bytes(), &timer.write(), text.as_bytes()].concat()
 }
 
 /// A key change, made by the library. It travels inside an ordinary locked
@@ -70,7 +70,7 @@ pub fn new_keys(change: &[u8]) -> Vec<u8> {
 
 /// What can arrive in an open chat.
 pub enum Inside<'a> {
-    Text { number: u64, time: u64, text: &'a str },
+    Text { number: u64, time: u64, timer: Setting, text: &'a str },
     NewKeys(&'a [u8]),
 }
 
@@ -78,13 +78,15 @@ pub fn read(bytes: &[u8]) -> Result<Inside<'_>, Error> {
     match bytes.split_first() {
         Some((&TEXT, rest)) => {
             let (number, rest) = rest.split_first_chunk().ok_or(Error::Refused)?;
-            let (time, text) = rest.split_first_chunk().ok_or(Error::Refused)?;
+            let (time, rest) = rest.split_first_chunk().ok_or(Error::Refused)?;
+            let (timer, text) = rest.split_first_chunk().ok_or(Error::Refused)?;
             if text.len() > MAX_TEXT {
                 return Err(Error::Refused);
             }
             Ok(Inside::Text {
                 number: u64::from_be_bytes(*number),
                 time: u64::from_be_bytes(*time),
+                timer: Setting::read(timer)?,
                 text: std::str::from_utf8(text).or(Err(Error::Refused))?,
             })
         }

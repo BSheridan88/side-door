@@ -4,14 +4,15 @@
 //! interface. The encryption library behind it is only ever named in `mls.rs`,
 //! so it can be replaced without touching the rest.
 //!
-//! Not finished, and not safe to rely on yet. Still to come: timers
-//! and safe saving.
+//! Not finished, and not safe to rely on yet. Still to come: safe
+//! saving.
 
 mod chat;
 mod inside;
 mod link;
 mod mls;
 mod text;
+mod timer;
 mod words;
 
 use std::fmt;
@@ -19,6 +20,7 @@ use std::fmt;
 pub use chat::{Chat, Message, Opened};
 use inside::Between;
 use link::{Door, Fingerprint};
+pub use timer::Countdown;
 pub use words::Words;
 
 /// The rules a chat follows: which encryption, which settings, which layout.
@@ -37,6 +39,10 @@ pub const BOX: usize = 8192;
 /// A side whose turn it is changes keys after this many messages, or a day.
 pub const MESSAGES_PER_KEYS: u32 = 20;
 pub const DAY: u64 = 24 * 60 * 60;
+/// The shortest and longest timer for disappearing messages, in seconds: one
+/// minute and 30 days.
+pub const MIN_TIMER: u32 = 60;
+pub const MAX_TIMER: u32 = 30 * DAY as u32;
 
 /// Why something didn't work. Says nothing about keys or text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +62,8 @@ pub enum Error {
     TooLong,
     /// The name is empty, or has characters that could fool whoever reads it.
     BadName,
+    /// The timer is shorter or longer than allowed.
+    BadTimer,
     /// Something went wrong on this device.
     Failed,
 }
@@ -69,6 +77,7 @@ impl fmt::Display for Error {
             Error::KeysMissing => "keys missing",
             Error::TooLong => "too long",
             Error::BadName => "bad name",
+            Error::BadTimer => "bad timer",
             Error::Failed => "failed",
         })
     }
@@ -281,6 +290,7 @@ fn split(knock: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timer::Setting;
 
     pub fn pair() -> (Chat, Chat) {
         let mut owner = Invite::new().unwrap();
@@ -311,7 +321,7 @@ mod tests {
             forged(&owner, |b| good(&Between { to: vec![7; 32], ..b })),
             forged(&owner, |b| good(&swap(b))),
             forged(&owner, |b| inside::come_in(&b)),
-            forged(&owner, |_| inside::text(1, 0, "hi")),
+            forged(&owner, |_| inside::text(1, 0, Setting::default(), "hi")),
             forged(&owner, |_| Vec::new()),
             forged(&owner, |b| good(&b)[..81].to_vec()),
             // The name claims to be longer than what's there.

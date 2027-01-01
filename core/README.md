@@ -14,6 +14,7 @@ Done so far:
 - one size for everything sent: 8,192 bytes
 - keys that change after 20 messages or a day, with the two sides taking turns
 - six matching words, to check that nobody is sitting between two people
+- a timer for disappearing messages, sent inside the lock
 
 Keys are only kept in memory for now.
 
@@ -21,6 +22,7 @@ Keys are only kept in memory for now.
 - `src/chat.rs` is a chat once both people are in.
 - `src/inside.rs` is what goes inside a locked message.
 - `src/link.rs` is what a link says, and `src/text.rs` is how it's spelled.
+- `src/timer.rs` is disappearing messages. The app does the deleting.
 - `src/words.rs` makes the matching words. We made the list in `src/words.txt` ourselves.
 - `src/mls.rs` is the only file that touches the encryption library.
 - `tests/` says what the rest of the project may rely on.
