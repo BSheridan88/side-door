@@ -1,8 +1,20 @@
 //! A chat once both people are in: numbered messages and changing keys.
+//!
+//! Sending the same keys' worth twice is the worst thing that could happen
+//! here, and a crash at the wrong moment could cause it. So locked boxes wait
+//! in the chat, and only come out once the app says they're saved.
 
 use std::fmt;
 
-use crate::{inside, link::Fingerprint, mls, stamp, timer::Setting, unstamp, words, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS};
+use crate::{
+    inside,
+    link::{Door, Fingerprint},
+    mls,
+    save::{self, In, Kind, Out, SaveKey, Saved},
+    stamp,
+    timer::Setting,
+    unstamp, words, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS,
+};
 
 /// Something from the other side.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +55,11 @@ pub struct Chat {
     /// Messages either way since keys last changed, and when that was.
     since_keys: u32,
     keys_from: Option<u64>,
+    /// Locked and not yet confirmed by the relay, oldest first.
+    outbox: Vec<Vec<u8>>,
+    /// How many of those are safely on disk, and how many came before them.
+    ready: usize,
+    gone: u64,
 }
 
 impl Chat {
@@ -59,7 +76,97 @@ impl Chat {
             seen: Seen::default(),
             since_keys: 0,
             keys_from: None,
+            outbox: Vec::new(),
+            ready: 0,
+            gone: 0,
         })
+    }
+
+    /// Puts the answer that lets the guest in first in the outbox.
+    pub(crate) fn answer(mut self, answer: &[u8]) -> Result<Self, Error> {
+        self.seal(answer)?;
+        Ok(self)
+    }
+
+    /// Everything about the chat, locked with the device's key. Save it after
+    /// every call to `lock`, `open`, `set_timer` and `delivered`, in one step
+    /// with the message's text, in place of the save before it. Then call
+    /// `written`. After opening a box, save before telling the relay you have
+    /// it. Never go back to an older save, and never open one save twice.
+    pub fn save(&self, key: &SaveKey) -> Result<Saved, Error> {
+        let mut out = Out::default();
+        self.chat.write(&mut out)?;
+        out.bytes(self.words.join(" ").as_bytes());
+        out.bytes(&self.timer.write());
+        out.number(self.sent);
+        out.number(self.seen.highest);
+        out.number(self.seen.gaps.len() as u64);
+        for (first, last) in &self.seen.gaps {
+            out.number(*first);
+            out.number(*last);
+        }
+        out.number(self.since_keys.into());
+        out.number(self.keys_from.is_some().into());
+        out.number(self.keys_from.unwrap_or(0));
+        out.number(self.outbox.len() as u64);
+        for locked in &self.outbox {
+            out.bytes(locked);
+        }
+        let bytes = save::lock(Kind::Chat, key, &out)?;
+        Ok(Saved { bytes, mark: self.gone + self.outbox.len() as u64 })
+    }
+
+    /// Carries on from a save. Whatever was waiting to be sent still is.
+    pub fn restore(saved: &[u8], key: &SaveKey) -> Result<Self, Error> {
+        let bytes = save::open(Kind::Chat, key, saved)?;
+        let mut from = In(&bytes);
+        let chat = mls::Chat::read(&mut from)?;
+        let words = words::read(from.text()?)?;
+        let timer = Setting::read(&from.array()?)?;
+        let sent = from.number()?;
+        let mut seen = Seen { highest: from.number()?, gaps: Vec::new() };
+        for _ in 0..from.number()? {
+            seen.gaps.push((from.number()?, from.number()?));
+        }
+        let since_keys = from.number()?.try_into().or(Err(Error::Broken))?;
+        let keys_from = (from.number()? == 1, from.number()?);
+        let keys_from = keys_from.0.then_some(keys_from.1);
+        let mut outbox = Vec::new();
+        for _ in 0..from.number()? {
+            outbox.push(from.bytes()?.to_vec());
+        }
+        from.end()?;
+        let ready = outbox.len();
+        Ok(Chat { chat, words, timer, sent, seen, since_keys, keys_from, outbox, ready, gone: 0 })
+    }
+
+    /// Say that a save is safely on disk, with its `mark`. Boxes in it may now
+    /// be sent.
+    pub fn written(&mut self, mark: u64) {
+        let covered = mark.saturating_sub(self.gone).min(self.outbox.len() as u64) as usize;
+        self.ready = self.ready.max(covered);
+    }
+
+    /// Boxes to send, oldest first. Sending one again is always safe: it's the
+    /// same box, and the relay and the other side ignore repeats. Anything
+    /// that isn't saved yet is left out.
+    pub fn unsent(&self) -> &[Vec<u8>] {
+        &self.outbox[..self.ready]
+    }
+
+    /// Say that the relay has this box.
+    pub fn delivered(&mut self, locked: &[u8]) {
+        if let Some(at) = self.unsent().iter().position(|unsent| unsent == locked) {
+            self.outbox.remove(at);
+            self.ready -= 1;
+            self.gone += 1;
+        }
+    }
+
+    /// The mailbox on the relay.
+    pub fn door(&self) -> Door {
+        // The version comes first in the ID.
+        self.chat.id().get(1..).and_then(|door| door.try_into().ok()).unwrap_or_default()
     }
 
     /// Both people see the same six, in the same order, unless someone is
@@ -92,25 +199,24 @@ impl Chat {
         self.timer.set(timer)
     }
 
-    /// Locks a message. `now` is seconds since 1970. Returns one or two boxes:
-    /// send them in order, and never skip one.
-    pub fn lock(&mut self, text: &str, now: u64) -> Result<Vec<Vec<u8>>, Error> {
+    /// Locks a message and puts it in the outbox. `now` is seconds since 1970.
+    /// Returns its number. Next: `save`, `written`, then send what's `unsent`.
+    pub fn lock(&mut self, text: &str, now: u64) -> Result<u64, Error> {
         if text.len() > MAX_TEXT {
             return Err(Error::TooLong);
         }
-        let mut boxes = Vec::with_capacity(2);
         if self.keys_are_due(now) {
             let change = self.chat.make_new_keys()?;
-            boxes.push(self.seal(&inside::new_keys(&change))?);
+            self.seal(&inside::new_keys(&change))?;
             self.chat.use_new_keys()?;
             self.since_keys = 0;
             self.keys_from = Some(now);
         }
         let number = self.sent + 1;
-        boxes.push(self.seal(&inside::text(number, now, self.timer, text))?);
+        self.seal(&inside::text(number, now, self.timer, text))?;
         self.sent = number;
         self.since_keys = self.since_keys.saturating_add(1);
-        Ok(boxes)
+        Ok(number)
     }
 
     /// Opens one box from the other side. Each one opens once. Open the oldest
@@ -150,8 +256,10 @@ impl Chat {
         self.my_turn() && (self.since_keys >= MESSAGES_PER_KEYS || now.saturating_sub(from) >= DAY)
     }
 
-    fn seal(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
-        seal(&mut self.chat, bytes, BOX - 1).map(stamp)
+    fn seal(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let locked = seal(&mut self.chat, bytes, BOX - 1)?;
+        self.outbox.push(stamp(locked));
+        Ok(())
     }
 }
 
@@ -208,6 +316,25 @@ impl Seen {
 }
 
 #[cfg(test)]
+impl Chat {
+    /// Takes boxes straight out, without saving.
+    pub fn send(&mut self, text: &str, now: u64) -> Result<Vec<Vec<u8>>, Error> {
+        self.lock(text, now)?;
+        Ok(self.take_all())
+    }
+
+    pub fn take_all(&mut self) -> Vec<Vec<u8>> {
+        self.ready = 0;
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        self.seal(bytes)?;
+        self.outbox.pop().ok_or(Error::Failed)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{tests::pair, MAX_TIMER, MIN_TIMER};
@@ -226,14 +353,14 @@ mod tests {
         // The guest claims to have changed it as often as can be counted.
         let mut bytes = with_timer(MAX_TIMER);
         bytes[21..25].copy_from_slice(&u32::MAX.to_be_bytes());
-        let locked = guest.seal(&bytes).unwrap();
+        let locked = guest.take(&bytes).unwrap();
         owner.open(&locked).unwrap();
         guest.sent = 1;
         owner.set_timer(Some(MIN_TIMER)).unwrap();
         guest.timer = Setting::read(bytes[17..25].try_into().unwrap()).unwrap();
-        owner.open(&guest.lock("hi", 0).unwrap()[0]).unwrap();
+        owner.open(&guest.send("hi", 0).unwrap()[0]).unwrap();
         assert_eq!(owner.timer(), Some(MIN_TIMER));
-        guest.open(&owner.lock("hi", 0).unwrap()[0]).unwrap();
+        guest.open(&owner.send("hi", 0).unwrap()[0]).unwrap();
         assert_eq!(guest.timer(), Some(MIN_TIMER));
     }
 
@@ -278,7 +405,7 @@ mod tests {
         // Changing keys out of turn.
         bad.push(inside::new_keys(&guest.chat.make_new_keys().unwrap()));
         for (i, bytes) in bad.iter().enumerate() {
-            let locked = guest.seal(bytes).unwrap();
+            let locked = guest.take(bytes).unwrap();
             assert_eq!(owner.open(&locked).err(), Some(Error::Refused), "case {i}");
         }
         // Padding that isn't empty.
@@ -287,7 +414,7 @@ mod tests {
         let locked = stamp(guest.chat.lock(&bytes).unwrap());
         assert_eq!(owner.open(&locked).err(), Some(Error::Refused));
         // The chat still works, and nothing was counted.
-        assert!(owner.open(&guest.lock("hi", 0).unwrap()[0]).is_ok());
+        assert!(owner.open(&guest.send("hi", 0).unwrap()[0]).is_ok());
         assert_eq!((owner.missing(), owner.timer()), (0, None));
     }
 
@@ -298,7 +425,7 @@ mod tests {
         let bare = owner.chat.make_new_keys().unwrap();
         assert_eq!(guest.open(&stamp(bare.clone())).err(), Some(Error::Refused));
         // And refusing it does no harm to the real one.
-        let locked = owner.seal(&inside::new_keys(&bare)).unwrap();
+        let locked = owner.take(&inside::new_keys(&bare)).unwrap();
         assert_eq!(guest.open(&locked), Ok(Opened::NewKeys));
     }
 
@@ -306,7 +433,7 @@ mod tests {
     fn nobody_can_be_added_to_a_chat() {
         let (mut owner, mut guest) = pair();
         let change = owner.chat.add_someone().unwrap();
-        let locked = owner.seal(&inside::new_keys(&change)).unwrap();
+        let locked = owner.take(&inside::new_keys(&change)).unwrap();
         assert_eq!(guest.open(&locked).err(), Some(Error::Refused));
         assert_eq!(guest.chat.people(), 2);
     }
@@ -319,7 +446,7 @@ mod tests {
             let (from, to) = if turn % 2 == 1 { (&mut owner, &mut guest) } else { (&mut guest, &mut owner) };
             let before = from.chat.lock_keys();
             from.since_keys = MESSAGES_PER_KEYS;
-            for locked in from.lock("hi", 0).unwrap() {
+            for locked in from.send("hi", 0).unwrap() {
                 to.open(&locked).unwrap();
             }
             assert_ne!(from.chat.lock_keys(), before);

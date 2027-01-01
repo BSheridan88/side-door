@@ -26,6 +26,17 @@ pub fn words(link: &Fingerprint, guest: &[u8; 32], start: &[u8; 48]) -> Result<W
     Ok(words)
 }
 
+/// Finds saved words in the list again.
+pub fn read(saved: &str) -> Result<Words, Error> {
+    let mut words = [""; 6];
+    let mut from = saved.split(' ');
+    for word in &mut words {
+        let saved = from.next().ok_or(Error::Broken)?;
+        *word = LIST.lines().find(|word| *word == saved).ok_or(Error::Broken)?;
+    }
+    Ok(words)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

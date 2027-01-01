@@ -1,5 +1,8 @@
 //! Disappearing messages: one timer for the chat, sent inside the lock, and a
 //! countdown that starts when a message is read.
+mod common;
+
+use common::*;
 use side_door_core::{
     Chat, Countdown, Error, Invite, Link, Message, Opened, BOX, DAY, MAX_TEXT, MAX_TIMER, MIN_TIMER,
 };
@@ -11,12 +14,12 @@ fn pair() -> (Chat, Chat) {
     let mut owner = Invite::new().unwrap();
     let link = Link::read(&owner.link("https://example.test").unwrap()).unwrap();
     let (mut guest, knock) = link.knock(owner.keys(), "Sam", "hello").unwrap();
-    let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    let (owner, answer) = owner.open(&knock).unwrap().let_in().unwrap();
     (owner, guest.open(&answer).unwrap())
 }
 
 fn one(chat: &mut Chat, text: &str) -> Vec<u8> {
-    let mut boxes = chat.lock(text, NOW).unwrap();
+    let mut boxes = chat.send(text, NOW).unwrap();
     assert_eq!(boxes.len(), 1);
     boxes.remove(0)
 }

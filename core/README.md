@@ -15,11 +15,14 @@ Done so far:
 - keys that change after 20 messages or a day, with the two sides taking turns
 - six matching words, to check that nobody is sitting between two people
 - a timer for disappearing messages, sent inside the lock
+- saving, so a chat survives a restart or a crash, and nothing is sent before it's saved
 
-Keys are only kept in memory for now.
+The core makes locked saves. Writing them to disk, and keeping the key that opens them, is
+the app's job.
 
 - `src/lib.rs` is the interface. Everything else uses only this.
 - `src/chat.rs` is a chat once both people are in.
+- `src/save.rs` is what a save looks like.
 - `src/inside.rs` is what goes inside a locked message.
 - `src/link.rs` is what a link says, and `src/text.rs` is how it's spelled.
 - `src/timer.rs` is disappearing messages. The app does the deleting.

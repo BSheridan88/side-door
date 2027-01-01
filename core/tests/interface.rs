@@ -1,4 +1,7 @@
 //! What the rest of Side Door may rely on. Nothing here names the library.
+mod common;
+
+use common::*;
 use side_door_core::{Chat, Error, Invite, Link, Opened, CHAT_VERSION};
 
 const SITE: &str = "https://example.test";
@@ -11,13 +14,13 @@ fn link(owner: &Invite) -> Link {
 fn pair() -> (Chat, Chat) {
     let mut owner = Invite::new().unwrap();
     let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
-    let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    let (owner, answer) = owner.open(&knock).unwrap().let_in().unwrap();
     (owner, guest.open(&answer).unwrap())
 }
 
 /// Locks one message that should need one box only.
 fn one(chat: &mut Chat, text: &str) -> Vec<u8> {
-    let mut boxes = chat.lock(text, 1_800_000_000).unwrap();
+    let mut boxes = chat.send(text, 1_800_000_000).unwrap();
     assert_eq!(boxes.len(), 1);
     boxes.remove(0)
 }
@@ -36,7 +39,7 @@ fn two_sides_can_chat() {
         for guest_sends in [true, false] {
             let (from, to) = if guest_sends { (&mut guest, &mut owner) } else { (&mut owner, &mut guest) };
             let said = format!("message {i}");
-            let boxes = from.lock(&said, 1_800_000_000).unwrap();
+            let boxes = from.send(&said, 1_800_000_000).unwrap();
             let (last, before) = boxes.split_last().unwrap();
             for locked in before {
                 assert_eq!(to.open(locked).unwrap(), Opened::NewKeys);
@@ -58,7 +61,7 @@ fn every_chat_has_a_version() {
 fn everything_sent_starts_with_the_version() {
     let mut owner = Invite::new().unwrap();
     let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
-    let (_, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    let (_, answer) = owner.open(&knock).unwrap().let_in().unwrap();
     let message = one(&mut guest.open(&answer).unwrap(), "hi");
     for sent in [owner.keys(), &knock, &answer, &message] {
         assert_eq!(sent[0], CHAT_VERSION);

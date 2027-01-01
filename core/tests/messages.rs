@@ -1,4 +1,7 @@
 //! Messages: numbers, times, one size for everything, and changing keys.
+mod common;
+
+use common::*;
 use side_door_core::{
     Chat, Error, Invite, Link, Message, Opened, BOX, DAY, MAX_FIRST, MAX_NAME, MAX_TEXT,
     MESSAGES_PER_KEYS,
@@ -10,12 +13,12 @@ fn pair() -> (Chat, Chat) {
     let mut owner = Invite::new().unwrap();
     let link = Link::read(&owner.link("https://example.test").unwrap()).unwrap();
     let (mut guest, knock) = link.knock(owner.keys(), "Sam", "hello").unwrap();
-    let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    let (owner, answer) = owner.open(&knock).unwrap().let_in().unwrap();
     (owner, guest.open(&answer).unwrap())
 }
 
 fn one(chat: &mut Chat, text: &str) -> Vec<u8> {
-    let mut boxes = chat.lock(text, NOW).unwrap();
+    let mut boxes = chat.send(text, NOW).unwrap();
     assert_eq!(boxes.len(), 1);
     boxes.remove(0)
 }
@@ -30,7 +33,7 @@ fn message(opened: Result<Opened, Error>) -> Message {
 /// Sends until the sender changes keys. Returns the key change, then the message.
 fn until_new_keys(from: &mut Chat, to: &mut Chat) -> (Vec<u8>, Vec<u8>) {
     for _ in 0..=MESSAGES_PER_KEYS {
-        let mut boxes = from.lock("x", NOW).unwrap();
+        let mut boxes = from.send("x", NOW).unwrap();
         if boxes.len() == 2 {
             return (boxes.remove(0), boxes.remove(0));
         }
@@ -43,7 +46,7 @@ fn until_new_keys(from: &mut Chat, to: &mut Chat) -> (Vec<u8>, Vec<u8>) {
 fn messages_carry_a_number_a_time_and_text() {
     let (mut owner, mut guest) = pair();
     for n in 1..=5u64 {
-        let boxes = guest.lock(&format!("number {n} 🚪"), NOW + n).unwrap();
+        let boxes = guest.send(&format!("number {n} 🚪"), NOW + n).unwrap();
         let got = message(owner.open(&boxes[0]));
         assert_eq!((got.number, got.time, got.text), (n, NOW + n, format!("number {n} 🚪")));
     }
@@ -57,7 +60,7 @@ fn everything_sent_is_one_size() {
         let mut owner = Invite::new().unwrap();
         let link = Link::read(&owner.link("https://example.test").unwrap()).unwrap();
         let (mut guest, knock) = link.knock(owner.keys(), &name, &first).unwrap();
-        let (mut owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+        let (mut owner, answer) = owner.open(&knock).unwrap().let_in().unwrap();
         let mut guest = guest.open(&answer).unwrap();
         let mut sizes = vec![knock.len(), answer.len()];
         for length in [0, 1, 63, 64, 300, MAX_TEXT - 1, MAX_TEXT] {
@@ -83,7 +86,7 @@ fn everything_sent_is_one_size() {
 #[test]
 fn long_messages_are_refused_before_sending() {
     let (mut owner, mut guest) = pair();
-    assert_eq!(guest.lock(&"z".repeat(MAX_TEXT + 1), NOW).err(), Some(Error::TooLong));
+    assert_eq!(guest.send(&"z".repeat(MAX_TEXT + 1), NOW).err(), Some(Error::TooLong));
     // It didn't use up a number.
     assert_eq!(message(owner.open(&one(&mut guest, "hi"))).number, 1);
 }
@@ -124,7 +127,7 @@ fn a_thousand_messages_each_way_some_out_of_order() {
         let (from, to) = if round % 2 == 0 { (&mut guest, &mut owner) } else { (&mut owner, &mut guest) };
         for _ in 0..2 {
             let mut boxes: Vec<_> =
-                (0..10).flat_map(|n| from.lock(&format!("{round} {n}"), NOW).unwrap()).collect();
+                (0..10).flat_map(|n| from.send(&format!("{round} {n}"), NOW).unwrap()).collect();
             boxes.reverse();
             // Anything waiting on a key change is tried again once it's here.
             while !boxes.is_empty() {
@@ -151,7 +154,7 @@ fn keys_change_after_enough_messages_and_sides_take_turns() {
     for _ in 0..MESSAGES_PER_KEYS * 3 {
         message(owner.open(&one(&mut guest, "x")));
     }
-    let boxes = owner.lock("x", NOW).unwrap();
+    let boxes = owner.send("x", NOW).unwrap();
     assert_eq!(boxes.len(), 2);
     assert_eq!(guest.open(&boxes[0]).unwrap(), Opened::NewKeys);
     message(guest.open(&boxes[1]));
@@ -159,18 +162,18 @@ fn keys_change_after_enough_messages_and_sides_take_turns() {
     for _ in 0..MESSAGES_PER_KEYS * 3 {
         message(guest.open(&one(&mut owner, "x")));
     }
-    assert_eq!(guest.lock("x", NOW).unwrap().len(), 2);
+    assert_eq!(guest.send("x", NOW).unwrap().len(), 2);
 }
 
 #[test]
 fn keys_change_after_a_day() {
     let (mut owner, mut guest) = pair();
-    let first = owner.lock("x", NOW).unwrap();
+    let first = owner.send("x", NOW).unwrap();
     message(guest.open(&first[0]));
-    assert_eq!(owner.lock("x", NOW + DAY - 1).unwrap().len(), 1);
-    assert_eq!(owner.lock("x", NOW + DAY).unwrap().len(), 2);
+    assert_eq!(owner.send("x", NOW + DAY - 1).unwrap().len(), 1);
+    assert_eq!(owner.send("x", NOW + DAY).unwrap().len(), 2);
     // A clock that jumps back doesn't break anything.
-    assert_eq!(owner.lock("x", 0).unwrap().len(), 1);
+    assert_eq!(owner.send("x", 0).unwrap().len(), 1);
 }
 
 #[test]

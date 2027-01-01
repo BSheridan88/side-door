@@ -1,4 +1,7 @@
 //! Knocking, and being let in.
+mod common;
+
+use common::*;
 use side_door_core::{Chat, Error, Invite, Knock, Link, Opened, Waiting, MAX_FIRST, MAX_NAME};
 
 fn link(owner: &Invite) -> Link {
@@ -13,7 +16,7 @@ fn knocked(name: &str, text: &str) -> (Knock, Waiting) {
 
 fn let_in() -> (Chat, Chat) {
     let (knock, mut guest) = knocked("Sam", "hello");
-    let (owner, answer) = knock.approve().unwrap();
+    let (owner, answer) = knock.let_in().unwrap();
     (owner, guest.open(&answer).unwrap())
 }
 
@@ -30,7 +33,7 @@ fn approving_opens_the_chat_for_both() {
     let (mut owner, mut guest) = let_in();
     for said in ["thanks", "welcome"] {
         let (from, to) = if said == "thanks" { (&mut guest, &mut owner) } else { (&mut owner, &mut guest) };
-        let boxes = from.lock(said, 0).unwrap();
+        let boxes = from.send(said, 0).unwrap();
         let Opened::Text(heard) = to.open(&boxes[0]).unwrap() else { panic!("not a message") };
         assert_eq!(heard.text, said);
     }
@@ -46,8 +49,8 @@ fn the_name_and_message_are_locked() {
 #[test]
 fn a_bad_answer_keeps_the_guest_waiting() {
     let (knock, mut guest) = knocked("Sam", "hello");
-    let (_, other) = knocked("Sam", "hello").0.approve().unwrap();
-    let (mut owner, answer) = knock.approve().unwrap();
+    let (_, other) = knocked("Sam", "hello").0.let_in().unwrap();
+    let (mut owner, answer) = knock.let_in().unwrap();
     for i in 1..answer.len() {
         let mut bad = answer.clone();
         bad[i] ^= 1;
@@ -58,7 +61,7 @@ fn a_bad_answer_keeps_the_guest_waiting() {
     // Another door's answer doesn't let anyone in here.
     assert_eq!(guest.open(&other).err(), Some(Error::Refused));
     // An ordinary message isn't a yes.
-    let message = owner.lock("hi", 0).unwrap();
+    let message = owner.send("hi", 0).unwrap();
     assert_eq!(guest.open(&message[0]).err(), Some(Error::Refused));
     assert!(guest.open(&answer).is_ok());
 }
@@ -66,7 +69,7 @@ fn a_bad_answer_keeps_the_guest_waiting() {
 #[test]
 fn an_answer_works_once() {
     let (knock, mut guest) = knocked("Sam", "hello");
-    let (_, answer) = knock.approve().unwrap();
+    let (_, answer) = knock.let_in().unwrap();
     let mut chat = guest.open(&answer).unwrap();
     assert_eq!(guest.open(&answer).err(), Some(Error::Refused));
     assert_eq!(chat.open(&answer).err(), Some(Error::Refused));
@@ -77,7 +80,7 @@ fn a_knock_cannot_be_used_as_a_message_or_an_answer() {
     let mut owner = Invite::new().unwrap();
     let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
     assert!(guest.open(&knock).is_err());
-    let (mut chat, _) = owner.open(&knock).unwrap().approve().unwrap();
+    let (mut chat, _) = owner.open(&knock).unwrap().let_in().unwrap();
     assert!(chat.open(&knock).is_err());
 }
 

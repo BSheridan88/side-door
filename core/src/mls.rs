@@ -4,9 +4,15 @@
 use openmls::prelude::{tls_codec::*, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::{OpenMlsRustCrypto, RustCrypto};
-use openmls_traits::{random::OpenMlsRand, types::HashType};
+use openmls_traits::{
+    random::OpenMlsRand,
+    types::{AeadType, HashType},
+};
 
-use crate::{Error, DAY};
+use crate::{
+    save::{In, Out},
+    Error, DAY,
+};
 
 /// X25519 and ML-KEM-768 together, so a chat stays shut if either one holds.
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
@@ -27,17 +33,18 @@ const LINK_DAYS: u64 = 7;
 pub const OVERHEAD: usize = 147;
 
 pub struct Device {
-    // Keeps keys in memory only. Safe saving replaces this later in Stage 1.
+    // The library's working memory. It never reaches the disk by itself: the
+    // app saves a locked copy of it through `write`.
     library: OpenMlsRustCrypto,
     signer: SignatureKeyPair,
 }
 
 impl Device {
     pub fn new() -> Result<Self, Error> {
-        Ok(Device {
-            library: OpenMlsRustCrypto::default(),
-            signer: SignatureKeyPair::new(SUITE.signature_algorithm()).or(Err(Error::Failed))?,
-        })
+        let library = OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(SUITE.signature_algorithm()).or(Err(Error::Failed))?;
+        signer.store(library.storage()).or(Err(Error::Failed))?;
+        Ok(Device { library, signer })
     }
 
     /// The library wants a name here. It's visible to the relay, so leave it empty.
@@ -48,9 +55,28 @@ impl Device {
         }
     }
 
-    /// Random bytes from the system's secure generator.
-    pub fn random<const N: usize>(&self) -> Result<[u8; N], Error> {
-        self.library.rand().random_array().or(Err(Error::Failed))
+    /// Everything needed to carry on later, unlocked. Only for a locked save.
+    pub fn write(&self, out: &mut Out) -> Result<(), Error> {
+        out.bytes(self.signer.public());
+        let values = self.library.storage().values.read().or(Err(Error::Failed))?;
+        out.number(values.len() as u64);
+        for (name, value) in values.iter() {
+            out.bytes(name);
+            out.bytes(value);
+        }
+        Ok(())
+    }
+
+    pub fn read(from: &mut In) -> Result<Self, Error> {
+        let public = from.bytes()?;
+        let library = OpenMlsRustCrypto::default();
+        for _ in 0..from.number()? {
+            let (name, value) = (from.bytes()?.to_vec(), from.bytes()?.to_vec());
+            library.storage().values.write().or(Err(Error::Failed))?.insert(name, value);
+        }
+        let scheme = SUITE.signature_algorithm();
+        let signer = SignatureKeyPair::read(library.storage(), public, scheme);
+        Ok(Device { library, signer: signer.ok_or(Error::Broken)? })
     }
 
     pub fn public_keys(&self) -> Result<Vec<u8>, Error> {
@@ -158,6 +184,21 @@ pub struct Chat {
 }
 
 impl Chat {
+    pub fn write(&self, out: &mut Out) -> Result<(), Error> {
+        self.device.write(out)?;
+        out.bytes(self.id());
+        Ok(())
+    }
+
+    pub fn read(from: &mut In) -> Result<Self, Error> {
+        let device = Device::read(from)?;
+        let id = GroupId::from_slice(from.bytes()?);
+        let group = MlsGroup::load(device.library.storage(), &id)
+            .or(Err(Error::Broken))?
+            .ok_or(Error::Broken)?;
+        Ok(Chat { device, group })
+    }
+
     pub fn id(&self) -> &[u8] {
         self.group.group_id().as_slice()
     }
@@ -267,6 +308,38 @@ fn ratchet() -> SenderRatchetConfiguration {
 fn link_dates(now: u64) -> Lifetime {
     let today = now - now % DAY;
     Lifetime::init(today - DAY, today + (LINK_DAYS + 1) * DAY)
+}
+
+/// Random bytes from the system's secure generator.
+pub fn random<const N: usize>() -> Result<[u8; N], Error> {
+    RustCrypto::default().random_array().or(Err(Error::Failed))
+}
+
+/// Locks a save with AES-256-GCM, under a key made for this one save from the
+/// device's key and a fresh random salt.
+pub fn lock_save(key: &[u8; 32], salt: &[u8; 32], label: &[u8], bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let once = key_for_one_save(key, salt, label)?;
+    let (key, nonce) = once.as_slice().split_at(32);
+    RustCrypto::default()
+        .aead_encrypt(AeadType::Aes256Gcm, key, bytes, nonce, label)
+        .or(Err(Error::Failed))
+}
+
+pub fn open_save(key: &[u8; 32], salt: &[u8; 32], label: &[u8], locked: &[u8]) -> Result<Vec<u8>, Error> {
+    let once = key_for_one_save(key, salt, label)?;
+    let (key, nonce) = once.as_slice().split_at(32);
+    RustCrypto::default()
+        .aead_decrypt(AeadType::Aes256Gcm, key, locked, nonce, label)
+        .or(Err(Error::Refused))
+}
+
+/// 32 bytes of key, then a 12-byte nonce, by the standard HKDF recipe.
+fn key_for_one_save(key: &[u8; 32], salt: &[u8; 32], label: &[u8]) -> Result<SecretVLBytes, Error> {
+    let crypto = RustCrypto::default();
+    let mixed = crypto.hkdf_extract(HashType::Sha2_256, salt, key).or(Err(Error::Failed))?;
+    crypto
+        .hkdf_expand(HashType::Sha2_256, mixed.as_slice(), label, 32 + 12)
+        .or(Err(Error::Failed))
 }
 
 pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], Error> {

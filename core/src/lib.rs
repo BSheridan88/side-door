@@ -4,13 +4,13 @@
 //! interface. The encryption library behind it is only ever named in `mls.rs`,
 //! so it can be replaced without touching the rest.
 //!
-//! Not finished, and not safe to rely on yet. Still to come: safe
-//! saving.
+//! Not finished, and not safe to rely on yet.
 
 mod chat;
 mod inside;
 mod link;
 mod mls;
+mod save;
 mod text;
 mod timer;
 mod words;
@@ -20,6 +20,8 @@ use std::fmt;
 pub use chat::{Chat, Message, Opened};
 use inside::Between;
 use link::{Door, Fingerprint};
+pub use save::{new_save_key, SaveKey, Saved};
+use save::{In, Kind, Out};
 pub use timer::Countdown;
 pub use words::Words;
 
@@ -99,7 +101,7 @@ impl Invite {
     /// Makes a door and new keys.
     pub fn new() -> Result<Self, Error> {
         let device = mls::Device::new()?;
-        let door = device.random()?;
+        let door = mls::random()?;
         let keys = stamp(device.public_keys()?);
         let print = link::fingerprint(&door, &keys)?;
         Ok(Invite { device: Some(device), door, keys, print })
@@ -114,6 +116,26 @@ impl Invite {
     /// anything, and the link gives away any change to them.
     pub fn keys(&self) -> &[u8] {
         &self.keys
+    }
+
+    /// Save this before giving the link to anyone. Once a knock opens, save
+    /// the knock in its place, in one step.
+    pub fn save(&self, key: &SaveKey) -> Result<Vec<u8>, Error> {
+        let mut out = Out::default();
+        self.device.as_ref().ok_or(Error::Refused)?.write(&mut out)?;
+        out.bytes(&self.door);
+        out.bytes(&self.keys);
+        out.bytes(&self.print);
+        save::lock(Kind::Invite, key, &out)
+    }
+
+    pub fn restore(saved: &[u8], key: &SaveKey) -> Result<Self, Error> {
+        let bytes = save::open(Kind::Invite, key, saved)?;
+        let mut from = In(&bytes);
+        let device = Some(mls::Device::read(&mut from)?);
+        let (door, keys, print) = (from.array()?, from.bytes()?.to_vec(), from.array()?);
+        from.end()?;
+        Ok(Invite { device, door, keys, print })
     }
 
     /// The link to give to one person. `site` is the guest page's address.
@@ -162,11 +184,31 @@ impl Knock {
         &self.text
     }
 
-    /// Lets the guest in. Returns the chat and the answer to send.
-    pub fn approve(mut self) -> Result<(Chat, Vec<u8>), Error> {
+    /// Lets the guest in. The answer waits in the chat's outbox. Save the chat
+    /// in place of the knock, in one step.
+    pub fn approve(self) -> Result<Chat, Error> {
         let (sent, _) = between(&self.chat, self.door)?;
-        let answer = chat::seal(&mut self.chat, &inside::come_in(&sent), BOX - 1)?;
-        Ok((Chat::new(self.chat, &self.print)?, stamp(answer)))
+        Chat::new(self.chat, &self.print)?.answer(&inside::come_in(&sent))
+    }
+
+    pub fn save(&self, key: &SaveKey) -> Result<Vec<u8>, Error> {
+        let mut out = Out::default();
+        self.chat.write(&mut out)?;
+        out.bytes(&self.door);
+        out.bytes(&self.print);
+        out.bytes(self.name.as_bytes());
+        out.bytes(self.text.as_bytes());
+        save::lock(Kind::Knock, key, &out)
+    }
+
+    pub fn restore(saved: &[u8], key: &SaveKey) -> Result<Self, Error> {
+        let bytes = save::open(Kind::Knock, key, saved)?;
+        let mut from = In(&bytes);
+        let chat = mls::Chat::read(&mut from)?;
+        let (door, print) = (from.array()?, from.array()?);
+        let (name, text) = (from.text()?.into(), from.text()?.into());
+        from.end()?;
+        Ok(Knock { chat, door, print, name, text })
     }
 }
 
@@ -188,7 +230,8 @@ impl Link {
     }
 
     /// Knocks, using the keys the relay handed over, if they're the ones the
-    /// link promised. Returns the guest's side and the knock to send.
+    /// link promised. Returns the guest's side and the knock to send. Save the
+    /// guest's side first.
     pub fn knock(&self, keys: &[u8], name: &str, text: &str) -> Result<(Waiting, Vec<u8>), Error> {
         let owner = unstamp(keys)?;
         if link::fingerprint(&self.door, keys)? != self.print {
@@ -199,7 +242,13 @@ impl Link {
         let first = inside::knock(&sent, name, text)?;
         let first = chat::seal(&mut chat, &first, room_after(&start)?)?;
         let knock = stamp(join(&start, &first));
-        Ok((Waiting { chat: Some(chat), door: self.door, print: self.print }, knock))
+        let waiting = Waiting {
+            chat: Some(chat),
+            door: self.door,
+            print: self.print,
+            knock: knock.clone(),
+        };
+        Ok((waiting, knock))
     }
 }
 
@@ -208,9 +257,33 @@ pub struct Waiting {
     chat: Option<mls::Chat>,
     door: Door,
     print: Fingerprint,
+    knock: Vec<u8>,
 }
 
 impl Waiting {
+    /// The same knock again, in case the first try didn't get through.
+    pub fn knock(&self) -> &[u8] {
+        &self.knock
+    }
+
+    pub fn save(&self, key: &SaveKey) -> Result<Vec<u8>, Error> {
+        let mut out = Out::default();
+        self.chat.as_ref().ok_or(Error::Refused)?.write(&mut out)?;
+        out.bytes(&self.door);
+        out.bytes(&self.print);
+        out.bytes(&self.knock);
+        save::lock(Kind::Waiting, key, &out)
+    }
+
+    pub fn restore(saved: &[u8], key: &SaveKey) -> Result<Self, Error> {
+        let bytes = save::open(Kind::Waiting, key, saved)?;
+        let mut from = In(&bytes);
+        let chat = Some(mls::Chat::read(&mut from)?);
+        let (door, print, knock) = (from.array()?, from.array()?, from.bytes()?.to_vec());
+        from.end()?;
+        Ok(Waiting { chat, door, print, knock })
+    }
+
     /// Opens the owner's answer. Anything that isn't a yes changes nothing.
     pub fn open(&mut self, answer: &[u8]) -> Result<Chat, Error> {
         let answer = unstamp(answer)?;
@@ -296,7 +369,8 @@ mod tests {
         let mut owner = Invite::new().unwrap();
         let link = Link { door: owner.door, print: owner.print };
         let (mut guest, knock) = link.knock(owner.keys(), "Sam", "hi").unwrap();
-        let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+        let mut owner = owner.open(&knock).unwrap().approve().unwrap();
+        let answer = owner.take_all().remove(0);
         (owner, guest.open(&answer).unwrap())
     }
 

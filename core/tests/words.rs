@@ -1,5 +1,8 @@
 //! Matching words: six words both people read out to check that nobody is
 //! sitting between them.
+mod common;
+
+use common::*;
 use std::collections::HashSet;
 
 use side_door_core::{Chat, Invite, Link, Opened, MESSAGES_PER_KEYS};
@@ -13,7 +16,7 @@ fn pair() -> (Chat, Chat) {
 
 fn join(owner: &mut Invite, link: &Link) -> (Chat, Chat) {
     let (mut guest, knock) = link.knock(owner.keys(), "Sam", "hello").unwrap();
-    let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+    let (owner, answer) = owner.open(&knock).unwrap().let_in().unwrap();
     (owner, guest.open(&answer).unwrap())
 }
 
@@ -56,7 +59,7 @@ fn the_words_stay_the_same_for_the_whole_chat() {
     let mut changes = 0;
     for round in 0..MESSAGES_PER_KEYS * 4 {
         let (from, to) = if round % 2 == 0 { (&mut owner, &mut guest) } else { (&mut guest, &mut owner) };
-        for locked in from.lock("x", 0).unwrap() {
+        for locked in from.send("x", 0).unwrap() {
             changes += (to.open(&locked).unwrap() == Opened::NewKeys) as u32;
         }
         assert_eq!((owner.words(), guest.words()), (words, words));
