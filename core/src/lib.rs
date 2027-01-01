@@ -4,13 +4,17 @@
 //! interface. The encryption library behind it is only ever named in `mls.rs`,
 //! so it can be replaced without touching the rest.
 //!
-//! Not finished, and not safe to rely on yet. Still to come: links, what goes
-//! inside a knock, message numbers, one size for everything, matching words,
+//! Not finished, and not safe to rely on yet. Still to come: what goes inside
+//! a knock, message numbers, one size for everything, matching words,
 //! timers and safe saving.
 
+mod link;
 mod mls;
+mod text;
 
 use std::fmt;
+
+use link::{Door, Fingerprint};
 
 /// The rules a chat follows: which encryption, which settings, which layout.
 /// Any change that an older copy couldn't read needs a new number.
@@ -43,31 +47,82 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One side's fresh keys, for one chat only. Starting or joining uses them up.
-pub struct Device(mls::Device);
+/// The owner's side of a link nobody has used yet. Its keys are fresh, and no
+/// other link ever shares them.
+pub struct Invite {
+    /// Gone once someone has been let in, so a link works once.
+    device: Option<mls::Device>,
+    door: Door,
+    keys: Vec<u8>,
+    print: Fingerprint,
+}
 
-impl Device {
-    /// Makes new keys.
+impl Invite {
+    /// Makes a door and new keys.
     pub fn new() -> Result<Self, Error> {
-        mls::Device::new().map(Device)
+        let device = mls::Device::new()?;
+        let door = device.random()?;
+        let keys = stamp(device.public_keys()?);
+        let print = link::fingerprint(&door, &keys)?;
+        Ok(Invite { device: Some(device), door, keys, print })
     }
 
-    /// The public half, for the other side to start a chat with.
-    /// Each call makes a new one-time key.
-    pub fn public_keys(&self) -> Result<Vec<u8>, Error> {
-        self.0.public_keys().map(stamp)
+    /// The mailbox on the relay.
+    pub fn door(&self) -> Door {
+        self.door
     }
 
-    /// Guest: start a chat at `door` using the owner's public keys.
-    /// Returns the chat and the knock to send.
-    pub fn start(self, door: &[u8; 16], owner_keys: &[u8]) -> Result<(Chat, Vec<u8>), Error> {
-        let (chat, knock) = self.0.start(&chat_id(door), unstamp(owner_keys)?)?;
+    /// Public keys for the relay to hold until someone knocks. They can't open
+    /// anything, and the link gives away any change to them.
+    pub fn keys(&self) -> &[u8] {
+        &self.keys
+    }
+
+    /// The link to give to one person. `site` is the guest page's address.
+    pub fn link(&self, site: &str) -> Result<String, Error> {
+        link::write(site, &self.door, &self.print)
+    }
+
+    /// Opens a knock. A bad one changes nothing. A good one uses the link up.
+    pub fn join(&mut self, knock: &[u8]) -> Result<Chat, Error> {
+        let knock = unstamp(knock)?;
+        let device = self.device.take().ok_or(Error::Refused)?;
+        match device.join(&chat_id(&self.door), knock) {
+            Ok(chat) => Ok(Chat(chat)),
+            Err((device, error)) => {
+                self.device = Some(device);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A link someone was given.
+pub struct Link {
+    door: Door,
+    print: Fingerprint,
+}
+
+impl Link {
+    /// Reads a whole link, or just the part from the `#` on.
+    pub fn read(link: &str) -> Result<Self, Error> {
+        link::read(link).map(|(door, print)| Link { door, print })
+    }
+
+    /// The mailbox on the relay.
+    pub fn door(&self) -> Door {
+        self.door
+    }
+
+    /// Starts a chat with the keys the relay handed over, if they're the ones
+    /// the link promised. Returns the chat and the knock to send.
+    pub fn start(&self, keys: &[u8]) -> Result<(Chat, Vec<u8>), Error> {
+        let owner = unstamp(keys)?;
+        if link::fingerprint(&self.door, keys)? != self.print {
+            return Err(Error::Refused);
+        }
+        let (chat, knock) = mls::Device::new()?.start(&chat_id(&self.door), owner)?;
         Ok((Chat(chat), stamp(knock)))
-    }
-
-    /// Owner: open a knock that was left at `door`.
-    pub fn join(self, door: &[u8; 16], knock: &[u8]) -> Result<Chat, Error> {
-        self.0.join(&chat_id(door), unstamp(knock)?).map(Chat)
     }
 }
 
@@ -92,9 +147,14 @@ impl Chat {
 }
 
 // Never print what's inside.
-impl fmt::Debug for Device {
+impl fmt::Debug for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Device")
+        f.write_str("Invite")
+    }
+}
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Link")
     }
 }
 impl fmt::Debug for Chat {
@@ -105,7 +165,7 @@ impl fmt::Debug for Chat {
 
 /// The version is part of the chat's ID, which both sides' keys depend on.
 /// The byte `stamp` adds is only there to give a clear error early.
-fn chat_id(door: &[u8; 16]) -> [u8; 17] {
+fn chat_id(door: &Door) -> [u8; 17] {
     let mut id = [CHAT_VERSION; 17];
     id[1..].copy_from_slice(door);
     id

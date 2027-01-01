@@ -27,12 +27,13 @@ Left out on purpose: photos and files, group chats, public links, and "typing",
 
 ## How it is meant to work
 
-- The guest's keys travel in the part of the link after the `#`, which browsers
-  don't send to a server.
+- Each link carries a fingerprint of the owner's public keys, in the part after the
+  `#`, which browsers don't send to a server. The relay holds those public keys until
+  someone knocks. They can't open messages, and the fingerprint gives away any swap.
 - All encryption goes through [OpenMLS](https://github.com/openmls/openmls), using
   a quantum-safe setting that is still a draft standard. Side Door adds no encryption
   of its own.
-- The relay only holds locked messages. It deletes them once they are delivered,
+- Apart from those public keys, the relay only holds locked messages. It deletes them once they are delivered,
   or after 7 days at most.
 
 ## What it won't be able to promise

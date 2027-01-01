@@ -4,12 +4,17 @@ The lock core, in Rust: keys, links, locking and opening messages. Used by both 
 
 **Not finished, and not safe to rely on yet.**
 
-Done so far: a small interface for making keys, starting a chat, and locking and opening
-messages. Every chat carries a version number, and other versions are refused. Keys are
-only kept in memory for now.
+Done so far:
+
+- a small interface for starting a chat, and locking and opening messages
+- a version number in every chat, with other versions refused
+- links that work once, with fresh keys and a fingerprint the guest checks
+
+Keys are only kept in memory for now.
 
 - `src/lib.rs` is the interface. Everything else uses only this.
+- `src/link.rs` is what a link says, and `src/text.rs` is how it's spelled.
 - `src/mls.rs` is the only file that touches the encryption library.
-- `tests/interface.rs` says what the rest of the project may rely on.
+- `tests/` says what the rest of the project may rely on.
 
 Run the tests with `cargo test --locked`.

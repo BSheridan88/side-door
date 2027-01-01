@@ -1,13 +1,17 @@
 //! What the rest of Side Door may rely on. Nothing here names the library.
-use side_door_core::{Chat, Device, Error, CHAT_VERSION};
+use side_door_core::{Chat, Error, Invite, Link, CHAT_VERSION};
 
-const DOOR: [u8; 16] = *b"made-up-door-016";
+const SITE: &str = "https://example.test";
+
+/// What the guest gets by opening the owner's link.
+fn link(owner: &Invite) -> Link {
+    Link::read(&owner.link(SITE).unwrap()).unwrap()
+}
 
 fn pair() -> (Chat, Chat) {
-    let owner = Device::new().unwrap();
-    let keys = owner.public_keys().unwrap();
-    let (guest, knock) = Device::new().unwrap().start(&DOOR, &keys).unwrap();
-    (owner.join(&DOOR, &knock).unwrap(), guest)
+    let mut owner = Invite::new().unwrap();
+    let (guest, knock) = link(&owner).start(owner.keys()).unwrap();
+    (owner.join(&knock).unwrap(), guest)
 }
 
 #[test]
@@ -31,11 +35,10 @@ fn every_chat_has_a_version() {
 
 #[test]
 fn everything_sent_starts_with_the_version() {
-    let owner = Device::new().unwrap();
-    let keys = owner.public_keys().unwrap();
-    let (mut guest, knock) = Device::new().unwrap().start(&DOOR, &keys).unwrap();
+    let owner = Invite::new().unwrap();
+    let (mut guest, knock) = link(&owner).start(owner.keys()).unwrap();
     let message = guest.lock(b"hi").unwrap();
-    for sent in [&keys, &knock, &message] {
+    for sent in [owner.keys(), &knock, &message] {
         assert_eq!(sent[0], CHAT_VERSION);
     }
 }
@@ -44,38 +47,28 @@ fn everything_sent_starts_with_the_version() {
 fn other_versions_are_refused() {
     let (mut owner, mut guest) = pair();
     let good = guest.lock(b"hi").unwrap();
-    let stranger = Device::new().unwrap();
-    let keys = stranger.public_keys().unwrap();
-    let (_, knock) = Device::new().unwrap().start(&DOOR, &keys).unwrap();
+    let mut stranger = Invite::new().unwrap();
+    let (_, knock) = link(&stranger).start(stranger.keys()).unwrap();
     for version in (0..=255u8).filter(|v| *v != CHAT_VERSION) {
         let mut bad = good.clone();
         bad[0] = version;
         assert_eq!(owner.open(&bad), Err(Error::WrongVersion));
     }
-    let mut bad = keys.clone();
+    let mut bad = stranger.keys().to_vec();
     bad[0] = CHAT_VERSION + 1;
-    assert_eq!(Device::new().unwrap().start(&DOOR, &bad).err(), Some(Error::WrongVersion));
+    assert_eq!(link(&stranger).start(&bad).err(), Some(Error::WrongVersion));
     let mut bad = knock.clone();
     bad[0] = CHAT_VERSION + 1;
-    assert_eq!(stranger.join(&DOOR, &bad).err(), Some(Error::WrongVersion));
+    assert_eq!(stranger.join(&bad).err(), Some(Error::WrongVersion));
     // The chat still works afterwards.
     assert_eq!(owner.open(&good).unwrap(), b"hi");
 }
 
 #[test]
-fn a_knock_for_another_door_is_refused() {
-    let owner = Device::new().unwrap();
-    let keys = owner.public_keys().unwrap();
-    let (_, knock) = Device::new().unwrap().start(&DOOR, &keys).unwrap();
-    assert_eq!(owner.join(b"another-door-016", &knock).err(), Some(Error::Refused));
-}
-
-#[test]
 fn a_knock_for_someone_else_is_refused() {
-    let owner = Device::new().unwrap();
-    let keys = owner.public_keys().unwrap();
-    let (_, knock) = Device::new().unwrap().start(&DOOR, &keys).unwrap();
-    assert_eq!(Device::new().unwrap().join(&DOOR, &knock).err(), Some(Error::Refused));
+    let owner = Invite::new().unwrap();
+    let (_, knock) = link(&owner).start(owner.keys()).unwrap();
+    assert_eq!(Invite::new().unwrap().join(&knock).err(), Some(Error::Refused));
 }
 
 #[test]
@@ -106,8 +99,9 @@ fn broken_input_gives_an_error_not_a_crash() {
     assert!(owner.open(&long).is_err());
     let junk = [&[CHAT_VERSION][..], &[0xff; 4000]].concat();
     assert!(owner.open(&junk).is_err());
-    assert!(Device::new().unwrap().start(&DOOR, &junk).is_err());
-    assert!(Device::new().unwrap().join(&DOOR, &junk).is_err());
+    let mut other = Invite::new().unwrap();
+    assert!(link(&other).start(&junk).is_err());
+    assert!(other.join(&junk).is_err());
     assert_eq!(owner.open(&good).unwrap(), b"hi");
 }
 
@@ -123,18 +117,11 @@ fn shuffled_messages_still_open() {
 }
 
 #[test]
-fn devices_and_errors_never_print_secrets() {
+fn chats_links_and_errors_never_print_secrets() {
     let (owner, _) = pair();
     assert_eq!(format!("{owner:?}"), "Chat");
-    assert_eq!(format!("{:?}", Device::new().unwrap()), "Device");
+    let invite = Invite::new().unwrap();
+    assert_eq!(format!("{invite:?}"), "Invite");
+    assert_eq!(format!("{:?}", link(&invite)), "Link");
     assert_eq!(Error::Refused.to_string(), "refused");
-}
-
-#[test]
-fn public_keys_are_new_for_every_device() {
-    let a = Device::new().unwrap().public_keys().unwrap();
-    let b = Device::new().unwrap().public_keys().unwrap();
-    // Long runs in common would let someone link two doors to one person.
-    let shared = a.windows(16).skip(8).filter(|w| w.iter().any(|x| *x != 0)).filter(|w| b.windows(16).any(|v| v == *w)).count();
-    assert!(shared < 64, "{shared} shared stretches");
 }

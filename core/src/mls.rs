@@ -3,7 +3,8 @@
 
 use openmls::prelude::{tls_codec::*, *};
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_rust_crypto::{OpenMlsRustCrypto, RustCrypto};
+use openmls_traits::{random::OpenMlsRand, types::HashType};
 
 use crate::Error;
 
@@ -17,6 +18,11 @@ const LATE_MESSAGES: u32 = 40;
 const LONGEST_JUMP: u32 = 2000;
 /// Past key periods kept, for messages already on their way at a key change.
 const PAST_PERIODS: usize = 2;
+
+const DAY: u64 = 24 * 60 * 60;
+/// How long a link's public keys are good for. The relay drops unused links
+/// after 7 days. This is a second limit that doesn't depend on the relay.
+const LINK_DAYS: u64 = 7;
 
 pub struct Device {
     // Keeps keys in memory only. Safe saving replaces this later in Stage 1.
@@ -40,8 +46,18 @@ impl Device {
         }
     }
 
+    /// Random bytes from the system's secure generator.
+    pub fn random<const N: usize>(&self) -> Result<[u8; N], Error> {
+        self.library.rand().random_array().or(Err(Error::Failed))
+    }
+
     pub fn public_keys(&self) -> Result<Vec<u8>, Error> {
+        self.public_keys_for(link_dates(Lifetime::new(0).not_after()))
+    }
+
+    fn public_keys_for(&self, dates: Lifetime) -> Result<Vec<u8>, Error> {
         KeyPackage::builder()
+            .key_package_lifetime(dates)
             .build(SUITE, &self.library, &self.signer, self.credential())
             .or(Err(Error::Failed))?
             .key_package()
@@ -60,6 +76,7 @@ impl Device {
         let mut group = MlsGroup::builder()
             .ciphersuite(SUITE)
             .with_group_id(GroupId::from_slice(id))
+            .lifetime(link_dates(Lifetime::new(0).not_after()))
             .use_ratchet_tree_extension(true)
             .max_past_epochs(PAST_PERIODS)
             .sender_ratchet_configuration(ratchet())
@@ -73,7 +90,26 @@ impl Device {
         Ok((Chat { device: self, group }, knock))
     }
 
-    pub fn join(self, id: &[u8], knock: &[u8]) -> Result<Chat, Error> {
+    /// Gives the keys back when the knock is no good.
+    pub fn join(self, id: &[u8], knock: &[u8]) -> Result<Chat, (Self, Error)> {
+        // The library throws the one-time key away before it knows whether the
+        // knock is good, so junk could use up a link. Keep a copy to put back.
+        let keys = self.library.storage().values.read().map(|values| values.clone()).ok();
+        let Some(keys) = keys else {
+            return Err((self, Error::Failed));
+        };
+        match self.open_knock(id, knock) {
+            Ok(group) => Ok(Chat { device: self, group }),
+            Err(error) => {
+                if let Ok(mut values) = self.library.storage().values.write() {
+                    *values = keys;
+                }
+                Err((self, error))
+            }
+        }
+    }
+
+    fn open_knock(&self, id: &[u8], knock: &[u8]) -> Result<MlsGroup, Error> {
         let message = MlsMessageIn::tls_deserialize_exact(knock).or(Err(Error::Broken))?;
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             return Err(Error::Refused);
@@ -83,7 +119,12 @@ impl Device {
             .max_past_epochs(PAST_PERIODS)
             .sender_ratchet_configuration(ratchet())
             .build();
-        let group = StagedWelcome::new_from_welcome(&self.library, &settings, welcome, None)
+        // The dates were for the guest. A knock may wait longer than the link
+        // lasted, and the owner already knows their own keys.
+        let group = StagedWelcome::build_from_welcome(&self.library, &settings, welcome)
+            .or(Err(Error::Refused))?
+            .skip_lifetime_validation()
+            .build()
             .or(Err(Error::Refused))?
             .into_group(&self.library)
             .or(Err(Error::Refused))?;
@@ -94,7 +135,7 @@ impl Device {
         {
             return Err(Error::Refused);
         }
-        Ok(Chat { device: self, group })
+        Ok(group)
     }
 }
 
@@ -134,4 +175,97 @@ impl Chat {
 
 fn ratchet() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(LATE_MESSAGES, LONGEST_JUMP)
+}
+
+/// Whole days only. Exact times would tell the relay when a link was made.
+/// One day of slack before, for clocks that are wrong.
+fn link_dates(now: u64) -> Lifetime {
+    let today = now - now % DAY;
+    Lifetime::init(today - DAY, today + (LINK_DAYS + 1) * DAY)
+}
+
+pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], Error> {
+    let hash = RustCrypto::default().hash(HashType::Sha2_256, bytes).or(Err(Error::Failed))?;
+    hash.try_into().or(Err(Error::Failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &[u8] = b"made-up chat";
+
+    fn now() -> u64 {
+        Lifetime::new(0).not_after()
+    }
+
+    fn dates(keys: &[u8]) -> Lifetime {
+        let keys = KeyPackageIn::tls_deserialize_exact(keys).unwrap();
+        *keys.validate(&RustCrypto::default(), ProtocolVersion::Mls10).unwrap().life_time()
+    }
+
+    #[test]
+    fn public_keys_hold_whole_days_only() {
+        let dates = dates(&Device::new().unwrap().public_keys().unwrap());
+        assert_eq!((dates.not_before() % DAY, dates.not_after() % DAY), (0, 0));
+        // Two links made at different times on one day look the same.
+        assert_eq!(link_dates(1_800_000_000), link_dates(1_800_000_000 + 60));
+    }
+
+    #[test]
+    fn a_link_lasts_7_full_days_whatever_the_hour() {
+        for hour in 0..24 {
+            let made = 20_000 * DAY + hour * 3600;
+            let dates = link_dates(made);
+            assert!(dates.not_before() <= made - 3600);
+            assert!(dates.not_after() >= made + 7 * DAY);
+            assert!(dates.not_after() <= made + 8 * DAY);
+        }
+    }
+
+    #[test]
+    fn expired_and_future_keys_are_refused() {
+        for (from, to) in [(now() - 9 * DAY, now() - 1), (now() + DAY, now() + 2 * DAY)] {
+            let owner = Device::new().unwrap();
+            let keys = owner.public_keys_for(Lifetime::init(from, to)).unwrap();
+            assert_eq!(Device::new().unwrap().start(ID, &keys).err(), Some(Error::Refused));
+        }
+    }
+
+    #[test]
+    fn a_knock_can_wait_longer_than_the_link_lasted() {
+        let owner = Device::new().unwrap();
+        let keys = owner.public_keys_for(Lifetime::init(now() - DAY, now() + 2)).unwrap();
+        let (_, knock) = Device::new().unwrap().start(ID, &keys).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(owner.join(ID, &knock).is_ok());
+    }
+
+    #[test]
+    fn the_library_refuses_changed_keys_by_itself() {
+        // The fingerprint catches these first. This is the second lock.
+        let keys = Device::new().unwrap().public_keys().unwrap();
+        for i in (0..keys.len()).step_by(13) {
+            let mut bad = keys.clone();
+            bad[i] ^= 1;
+            assert!(Device::new().unwrap().start(ID, &bad).is_err(), "byte {i}");
+        }
+    }
+
+    #[test]
+    fn a_knock_for_another_chat_is_refused() {
+        let owner = Device::new().unwrap();
+        let keys = owner.public_keys().unwrap();
+        let (_, knock) = Device::new().unwrap().start(ID, &keys).unwrap();
+        let (owner, error) = owner.join(b"another chat", &knock).err().unwrap();
+        assert_eq!(error, Error::Refused);
+        assert!(owner.join(ID, &knock).is_ok());
+    }
+
+    #[test]
+    fn sha256_matches_the_standard() {
+        let hash = sha256(b"abc").unwrap();
+        assert_eq!(hash[..4], [0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(hash[28..], [0xf2, 0x00, 0x15, 0xad]);
+    }
 }
