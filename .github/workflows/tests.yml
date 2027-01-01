@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       # Plain git instead of a ready-made action, so no outside package is used.
       - name: Get the code
@@ -17,3 +17,17 @@ jobs:
           git checkout -q FETCH_HEAD
       - name: Run the empty test
         run: ./checks/empty-test.sh
+      - name: Only one file may touch the encryption library
+        run: ./checks/one-locking-file.sh
+      # Rust comes with GitHub's test machine. rust-toolchain.toml picks the version.
+      - name: Install the pinned Rust
+        working-directory: core
+        run: rustup toolchain install
+      - name: Test the lock core
+        working-directory: core
+        run: cargo test --locked
+      - name: Build it for the web and iPhone
+        working-directory: core
+        run: |
+          cargo build --locked --lib --target wasm32-unknown-unknown
+          cargo build --locked --lib --target aarch64-apple-ios

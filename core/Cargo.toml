@@ -1,0 +1,19 @@
+[package]
+name = "side-door-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Keys, locking and opening for Side Door"
+
+# Every package here needs the owner's yes first. See ../PACKAGES.md.
+[dependencies]
+openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+openmls = { version = "=0.10.0", features = ["js"] }
+
+[lints.rust]
+unsafe_code = "forbid"

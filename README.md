@@ -2,8 +2,8 @@
 
 A private inbox where you give people a link instead of your phone number.
 
-> **Status: planning.** Nothing here works yet. This repository holds the project
-> layout, and the code will be added one stage at a time. The design has not been
+> **Status: early building.** There's nothing to use yet. The first piece of the lock
+> core is here, and the rest will be added one stage at a time. The design has not been
 > independently reviewed, so don't rely on it for anything sensitive.
 
 ## The idea
@@ -29,8 +29,9 @@ Left out on purpose: photos and files, group chats, public links, and "typing",
 
 - The guest's keys travel in the part of the link after the `#`, which browsers
   don't send to a server.
-- All encryption goes through [vodozemac](https://github.com/matrix-org/vodozemac),
-  the Matrix project's library. Side Door adds no encryption of its own.
+- All encryption goes through [OpenMLS](https://github.com/openmls/openmls), using
+  a quantum-safe setting that is still a draft standard. Side Door adds no encryption
+  of its own.
 - The relay only holds locked messages. It deletes them once they are delivered,
   or after 7 days at most.
 
