@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{inside, mls, stamp, unstamp, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS};
+use crate::{inside, link::Fingerprint, mls, words, stamp, unstamp, Error, BOX, DAY, MAX_TEXT, MESSAGES_PER_KEYS};
 
 /// Something from the other side.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ impl fmt::Debug for Message {
 /// A chat between two people.
 pub struct Chat {
     chat: mls::Chat,
+    words: words::Words,
     sent: u64,
     seen: Seen,
     /// Messages either way since keys last changed, and when that was.
@@ -41,8 +42,19 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub(crate) fn new(chat: mls::Chat) -> Self {
-        Chat { chat, sent: 0, seen: Seen::default(), since_keys: 0, keys_from: None }
+    pub(crate) fn new(chat: mls::Chat, link: &Fingerprint) -> Result<Self, Error> {
+        let (me, them) = chat.sides()?;
+        let guest = if chat.is_owner() { them } else { me };
+        let guest = guest.try_into().or(Err(Error::Failed))?;
+        let words = words::words(link, &guest, &chat.start_value()?)?;
+        Ok(Chat { chat, words, sent: 0, seen: Seen::default(), since_keys: 0, keys_from: None })
+    }
+
+    /// Both people see the same six, in the same order, unless someone is
+    /// sitting between them. They say nothing about who the other person is.
+    /// They never change during a chat.
+    pub fn words(&self) -> words::Words {
+        self.words
     }
 
     /// The version this chat was started with.

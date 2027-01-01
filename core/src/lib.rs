@@ -4,20 +4,22 @@
 //! interface. The encryption library behind it is only ever named in `mls.rs`,
 //! so it can be replaced without touching the rest.
 //!
-//! Not finished, and not safe to rely on yet. Still to come: matching
-//! words, timers and safe saving.
+//! Not finished, and not safe to rely on yet. Still to come: timers
+//! and safe saving.
 
 mod chat;
 mod inside;
 mod link;
 mod mls;
 mod text;
+mod words;
 
 use std::fmt;
 
 pub use chat::{Chat, Message, Opened};
 use inside::Between;
 use link::{Door, Fingerprint};
+pub use words::Words;
 
 /// The rules a chat follows: which encryption, which settings, which layout.
 /// Any change that an older copy couldn't read needs a new number.
@@ -114,14 +116,14 @@ impl Invite {
     /// whether or not the guest is then let in.
     pub fn open(&mut self, knock: &[u8]) -> Result<Knock, Error> {
         let (start, first) = split(unstamp(knock)?)?;
-        let door = self.door;
+        let (door, print) = (self.door, self.print);
         let device = self.device.take().ok_or(Error::Refused)?;
         let opened = device.join(&chat_id(&door), start, |chat| {
             let bytes = chat.open(first)?;
             inside::read_knock(&between(chat, door)?.1, inside::unpad(&bytes)?)
         });
         match opened {
-            Ok((chat, (name, text))) => Ok(Knock { chat, door, name, text }),
+            Ok((chat, (name, text))) => Ok(Knock { chat, door, print, name, text }),
             Err((device, error)) => {
                 self.device = Some(device);
                 Err(error)
@@ -134,6 +136,7 @@ impl Invite {
 pub struct Knock {
     chat: mls::Chat,
     door: Door,
+    print: Fingerprint,
     name: String,
     text: String,
 }
@@ -154,7 +157,7 @@ impl Knock {
     pub fn approve(mut self) -> Result<(Chat, Vec<u8>), Error> {
         let (sent, _) = between(&self.chat, self.door)?;
         let answer = chat::seal(&mut self.chat, &inside::come_in(&sent), BOX - 1)?;
-        Ok((Chat::new(self.chat), stamp(answer)))
+        Ok((Chat::new(self.chat, &self.print)?, stamp(answer)))
     }
 }
 
@@ -187,7 +190,7 @@ impl Link {
         let first = inside::knock(&sent, name, text)?;
         let first = chat::seal(&mut chat, &first, room_after(&start)?)?;
         let knock = stamp(join(&start, &first));
-        Ok((Waiting { chat: Some(chat), door: self.door }, knock))
+        Ok((Waiting { chat: Some(chat), door: self.door, print: self.print }, knock))
     }
 }
 
@@ -195,6 +198,7 @@ impl Link {
 pub struct Waiting {
     chat: Option<mls::Chat>,
     door: Door,
+    print: Fingerprint,
 }
 
 impl Waiting {
@@ -204,7 +208,7 @@ impl Waiting {
         let chat = self.chat.as_mut().ok_or(Error::Refused)?;
         let bytes = chat.open(answer)?;
         inside::read_come_in(&between(chat, self.door)?.1, inside::unpad(&bytes)?)?;
-        self.chat.take().map(Chat::new).ok_or(Error::Failed)
+        Chat::new(self.chat.take().ok_or(Error::Failed)?, &self.print)
     }
 }
 

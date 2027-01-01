@@ -18,6 +18,6 @@ openmls = { version = "=0.10.0", features = ["js"] }
 [lints.rust]
 unsafe_code = "forbid"
 
-# The encryption is very slow without this. Only affects tests and local builds.
-[profile.dev.package."*"]
+# The encryption is very slow without this. Only affects tests.
+[profile.test.package."*"]
 opt-level = 2

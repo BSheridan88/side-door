@@ -202,6 +202,15 @@ impl Chat {
         self.group.epoch().as_u64()
     }
 
+    /// The same on both sides only if everything about how the chat started is
+    /// the same. Gone after the first key change.
+    pub fn start_value(&self) -> Result<[u8; 48], Error> {
+        if self.period() != 1 {
+            return Err(Error::Failed);
+        }
+        self.group.epoch_authenticator().as_slice().try_into().or(Err(Error::Failed))
+    }
+
     /// The guest starts the chat, so the guest is always first in it.
     pub fn is_owner(&self) -> bool {
         self.group.own_leaf_index().u32() != 0
