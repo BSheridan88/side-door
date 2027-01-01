@@ -33,6 +33,8 @@ Left out on purpose: photos and files, group chats, public links, and "typing",
 - All encryption goes through [OpenMLS](https://github.com/openmls/openmls), using
   a quantum-safe setting that is still a draft standard. Side Door adds no encryption
   of its own.
+- Every locked message is the same size. The relay can still see which mailbox it's
+  for, and how many times a chat has changed keys.
 - Apart from those public keys, the relay only holds locked messages. It deletes them once they are delivered,
   or after 7 days at most.
 

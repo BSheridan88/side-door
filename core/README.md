@@ -10,10 +10,14 @@ Done so far:
 - a version number in every chat, with other versions refused
 - links that work once, with fresh keys and a fingerprint the guest checks
 - knocking with a name and first message, and being let in or turned away
+- numbered messages with a time, so a missing one shows
+- one size for everything sent: 8,192 bytes
+- keys that change after 20 messages or a day, with the two sides taking turns
 
 Keys are only kept in memory for now.
 
 - `src/lib.rs` is the interface. Everything else uses only this.
+- `src/chat.rs` is a chat once both people are in.
 - `src/inside.rs` is what goes inside a locked message.
 - `src/link.rs` is what a link says, and `src/text.rs` is how it's spelled.
 - `src/mls.rs` is the only file that touches the encryption library.

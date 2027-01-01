@@ -4,10 +4,10 @@
 //! interface. The encryption library behind it is only ever named in `mls.rs`,
 //! so it can be replaced without touching the rest.
 //!
-//! Not finished, and not safe to rely on yet. Still to come: message
-//! numbers, one size for everything, matching words,
-//! timers and safe saving.
+//! Not finished, and not safe to rely on yet. Still to come: matching
+//! words, timers and safe saving.
 
+mod chat;
 mod inside;
 mod link;
 mod mls;
@@ -15,6 +15,7 @@ mod text;
 
 use std::fmt;
 
+pub use chat::{Chat, Message, Opened};
 use inside::Between;
 use link::{Door, Fingerprint};
 
@@ -24,8 +25,16 @@ pub const CHAT_VERSION: u8 = 1;
 
 /// The longest name a guest can knock with, in bytes.
 pub const MAX_NAME: usize = 100;
-/// The longest first message, in bytes. Roughly 500 words.
+/// The longest message a guest can knock with, in bytes. Roughly 330 words. It
+/// shares its box with the start of the chat, so it's shorter than the rest.
+pub const MAX_FIRST: usize = 2000;
+/// The longest message in an open chat, in bytes. Roughly 500 words.
 pub const MAX_TEXT: usize = 3000;
+/// Everything either side sends is exactly this many bytes.
+pub const BOX: usize = 8192;
+/// A side whose turn it is changes keys after this many messages, or a day.
+pub const MESSAGES_PER_KEYS: u32 = 20;
+pub const DAY: u64 = 24 * 60 * 60;
 
 /// Why something didn't work. Says nothing about keys or text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +46,10 @@ pub enum Error {
     Broken,
     /// Changed, repeated, or meant for another chat.
     Refused,
+    /// Locked with keys from a change that hasn't arrived. Keep the box and try
+    /// again after the ones before it. If nothing is left to wait for, the
+    /// change is lost, and the chat needs a new link.
+    KeysMissing,
     /// The name or message is over its limit.
     TooLong,
     /// The name is empty, or has characters that could fool whoever reads it.
@@ -51,6 +64,7 @@ impl fmt::Display for Error {
             Error::WrongVersion => "wrong version",
             Error::Broken => "broken",
             Error::Refused => "refused",
+            Error::KeysMissing => "keys missing",
             Error::TooLong => "too long",
             Error::BadName => "bad name",
             Error::Failed => "failed",
@@ -104,7 +118,7 @@ impl Invite {
         let device = self.device.take().ok_or(Error::Refused)?;
         let opened = device.join(&chat_id(&door), start, |chat| {
             let bytes = chat.open(first)?;
-            inside::read_knock(&between(chat, door)?.1, &bytes)
+            inside::read_knock(&between(chat, door)?.1, inside::unpad(&bytes)?)
         });
         match opened {
             Ok((chat, (name, text))) => Ok(Knock { chat, door, name, text }),
@@ -139,8 +153,8 @@ impl Knock {
     /// Lets the guest in. Returns the chat and the answer to send.
     pub fn approve(mut self) -> Result<(Chat, Vec<u8>), Error> {
         let (sent, _) = between(&self.chat, self.door)?;
-        let answer = self.chat.lock(&inside::come_in(&sent))?;
-        Ok((Chat(self.chat), stamp(answer)))
+        let answer = chat::seal(&mut self.chat, &inside::come_in(&sent), BOX - 1)?;
+        Ok((Chat::new(self.chat), stamp(answer)))
     }
 }
 
@@ -170,7 +184,8 @@ impl Link {
         }
         let (mut chat, start) = mls::Device::new()?.start(&chat_id(&self.door), owner)?;
         let (sent, _) = between(&chat, self.door)?;
-        let first = chat.lock(&inside::knock(&sent, name, text)?)?;
+        let first = inside::knock(&sent, name, text)?;
+        let first = chat::seal(&mut chat, &first, room_after(&start)?)?;
         let knock = stamp(join(&start, &first));
         Ok((Waiting { chat: Some(chat), door: self.door }, knock))
     }
@@ -188,28 +203,8 @@ impl Waiting {
         let answer = unstamp(answer)?;
         let chat = self.chat.as_mut().ok_or(Error::Refused)?;
         let bytes = chat.open(answer)?;
-        inside::read_come_in(&between(chat, self.door)?.1, &bytes)?;
-        self.chat.take().map(Chat).ok_or(Error::Failed)
-    }
-}
-
-/// A chat between two people.
-pub struct Chat(mls::Chat);
-
-impl Chat {
-    /// The version this chat was started with.
-    pub fn version(&self) -> u8 {
-        self.0.id().first().copied().unwrap_or(0)
-    }
-
-    /// Locks a message for the other side.
-    pub fn lock(&mut self, text: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.lock(&inside::text(text)).map(stamp)
-    }
-
-    /// Opens a message from the other side. Each one opens once.
-    pub fn open(&mut self, locked: &[u8]) -> Result<Vec<u8>, Error> {
-        inside::read_text(&self.0.open(unstamp(locked)?)?)
+        inside::read_come_in(&between(chat, self.door)?.1, inside::unpad(&bytes)?)?;
+        self.chat.take().map(Chat::new).ok_or(Error::Failed)
     }
 }
 
@@ -232,11 +227,6 @@ impl fmt::Debug for Waiting {
 impl fmt::Debug for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Link")
-    }
-}
-impl fmt::Debug for Chat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Chat")
     }
 }
 
@@ -273,6 +263,12 @@ fn join(start: &[u8], first: &[u8]) -> Vec<u8> {
     [&(start.len() as u32).to_be_bytes(), start, first].concat()
 }
 
+/// What's left of a box for the first message: all but the version, the length
+/// and the start.
+fn room_after(start: &[u8]) -> Result<usize, Error> {
+    (BOX - 1 - 4).checked_sub(start.len()).ok_or(Error::Failed)
+}
+
 fn split(knock: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let (length, rest) = knock.split_first_chunk().ok_or(Error::Broken)?;
     rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or(Error::Broken)
@@ -282,13 +278,21 @@ fn split(knock: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 mod tests {
     use super::*;
 
+    pub fn pair() -> (Chat, Chat) {
+        let mut owner = Invite::new().unwrap();
+        let link = Link { door: owner.door, print: owner.print };
+        let (mut guest, knock) = link.knock(owner.keys(), "Sam", "hi").unwrap();
+        let (owner, answer) = owner.open(&knock).unwrap().approve().unwrap();
+        (owner, guest.open(&answer).unwrap())
+    }
+
     /// A knock from a changed app: properly locked, with anything inside.
     fn forged(owner: &Invite, inside: impl FnOnce(Between) -> Vec<u8>) -> Vec<u8> {
         let keys = unstamp(owner.keys()).unwrap();
         let (mut chat, start) =
             mls::Device::new().unwrap().start(&chat_id(&owner.door), keys).unwrap();
         let sent = between(&chat, owner.door).unwrap().0;
-        let first = chat.lock(&inside(sent)).unwrap();
+        let first = chat::seal(&mut chat, &inside(sent), room_after(&start).unwrap()).unwrap();
         stamp(join(&start, &first))
     }
 
@@ -303,7 +307,7 @@ mod tests {
             forged(&owner, |b| good(&Between { to: vec![7; 32], ..b })),
             forged(&owner, |b| good(&swap(b))),
             forged(&owner, |b| inside::come_in(&b)),
-            forged(&owner, |_| inside::text(b"hi")),
+            forged(&owner, |_| inside::text(1, 0, "hi")),
             forged(&owner, |_| Vec::new()),
             forged(&owner, |b| good(&b)[..81].to_vec()),
             // The name claims to be longer than what's there.
@@ -316,7 +320,7 @@ mod tests {
                 bytes[82] = b'\n';
                 bytes
             }),
-            forged(&owner, |b| [good(&b), vec![b'x'; MAX_TEXT]].concat()),
+            forged(&owner, |b| [good(&b), vec![b'x'; MAX_FIRST]].concat()),
         ];
         for (i, knock) in bad.iter().enumerate() {
             assert_eq!(owner.open(knock).err(), Some(Error::Refused), "case {i}");
@@ -339,10 +343,10 @@ mod tests {
             [inside::come_in(&sent), vec![0]].concat(),
             inside::knock(&sent, "Sam", "hi").unwrap(),
         ] {
-            let answer = stamp(chat.lock(&wrong).unwrap());
+            let answer = stamp(chat::seal(&mut chat, &wrong, BOX - 1).unwrap());
             assert_eq!(guest.open(&answer).err(), Some(Error::Refused));
         }
-        let answer = stamp(chat.lock(&inside::come_in(&sent)).unwrap());
+        let answer = stamp(chat::seal(&mut chat, &inside::come_in(&sent), BOX - 1).unwrap());
         assert!(guest.open(&answer).is_ok());
     }
 }

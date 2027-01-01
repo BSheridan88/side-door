@@ -6,7 +6,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::{OpenMlsRustCrypto, RustCrypto};
 use openmls_traits::{random::OpenMlsRand, types::HashType};
 
-use crate::Error;
+use crate::{Error, DAY};
 
 /// X25519 and ML-KEM-768 together, so a chat stays shut if either one holds.
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
@@ -19,10 +19,12 @@ const LONGEST_JUMP: u32 = 2000;
 /// Past key periods kept, for messages already on their way at a key change.
 const PAST_PERIODS: usize = 2;
 
-const DAY: u64 = 24 * 60 * 60;
 /// How long a link's public keys are good for. The relay drops unused links
 /// after 7 days. This is a second limit that doesn't depend on the relay.
 const LINK_DAYS: u64 = 7;
+
+/// What locking adds to anything from 64 to 16,383 bytes long.
+pub const OVERHEAD: usize = 147;
 
 pub struct Device {
     // Keeps keys in memory only. Safe saving replaces this later in Stage 1.
@@ -178,16 +180,72 @@ impl Chat {
     pub fn open(&mut self, locked: &[u8]) -> Result<Vec<u8>, Error> {
         let message = MlsMessageIn::tls_deserialize_exact(locked).or(Err(Error::Broken))?;
         let message = message.try_into_protocol_message().or(Err(Error::Refused))?;
+        if message.group_id() == self.group.group_id() && message.epoch() > self.group.epoch() {
+            return Err(Error::KeysMissing);
+        }
+        // Everything arrives as an ordinary message, key changes included.
+        if message.content_type() != ContentType::Application {
+            return Err(Error::Refused);
+        }
         let opened = self
             .group
             .process_message(&self.device.library, message)
             .or(Err(Error::Refused))?;
         match opened.into_content() {
             ProcessedMessageContent::ApplicationMessage(text) => Ok(text.into_bytes()),
-            // Key changes come with the messages step. Until then nothing but
-            // text is accepted, so nobody can be added to a chat.
             _ => Err(Error::Refused),
         }
+    }
+
+    /// Counts key changes, starting from 1.
+    pub fn period(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+
+    /// The guest starts the chat, so the guest is always first in it.
+    pub fn is_owner(&self) -> bool {
+        self.group.own_leaf_index().u32() != 0
+    }
+
+    /// Makes new keys, but keeps using the old ones until `use_new_keys`.
+    pub fn make_new_keys(&mut self) -> Result<Vec<u8>, Error> {
+        let (library, signer) = (&self.device.library, &self.device.signer);
+        self.group
+            .self_update(library, signer, LeafNodeParameters::default())
+            .or(Err(Error::Failed))?
+            .into_commit()
+            .tls_serialize_detached()
+            .or(Err(Error::Failed))
+    }
+
+    pub fn use_new_keys(&mut self) -> Result<(), Error> {
+        self.group.merge_pending_commit(&self.device.library).or(Err(Error::Failed))
+    }
+
+    /// Takes the other side's new keys. It may change nothing else: not who is
+    /// here, and not who they are.
+    pub fn take_new_keys(&mut self, change: &[u8]) -> Result<(), Error> {
+        let (_, them) = self.sides()?;
+        let message = MlsMessageIn::tls_deserialize_exact(change)
+            .or(Err(Error::Refused))?
+            .try_into_protocol_message()
+            .or(Err(Error::Refused))?;
+        let opened = self
+            .group
+            .process_message(&self.device.library, message)
+            .or(Err(Error::Refused))?;
+        let ProcessedMessageContent::StagedCommitMessage(change) = opened.into_content() else {
+            return Err(Error::Refused);
+        };
+        let same_person = change
+            .update_path_leaf_node()
+            .is_some_and(|leaf| leaf.signature_key().as_slice() == them);
+        if !same_person || change.queued_proposals().next().is_some() {
+            return Err(Error::Refused);
+        }
+        self.group
+            .merge_staged_commit(&self.device.library, *change)
+            .or(Err(Error::Failed))
     }
 }
 
@@ -205,6 +263,31 @@ fn link_dates(now: u64) -> Lifetime {
 pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], Error> {
     let hash = RustCrypto::default().hash(HashType::Sha2_256, bytes).or(Err(Error::Failed))?;
     hash.try_into().or(Err(Error::Failed))
+}
+
+#[cfg(test)]
+impl Chat {
+    pub fn people(&self) -> usize {
+        self.group.members().count()
+    }
+
+    /// Differs whenever the keys do.
+    pub fn lock_keys(&self) -> Vec<u8> {
+        self.group.epoch_authenticator().as_slice().to_vec()
+    }
+
+    /// What a changed app might try.
+    pub fn add_someone(&mut self) -> Result<Vec<u8>, Error> {
+        let other = Device::new()?.public_keys()?;
+        let other = KeyPackageIn::tls_deserialize_exact(other)
+            .or(Err(Error::Broken))?
+            .validate(self.device.library.crypto(), ProtocolVersion::Mls10)
+            .or(Err(Error::Refused))?;
+        let (library, signer) = (&self.device.library, &self.device.signer);
+        let (change, ..) =
+            self.group.add_members(library, signer, &[other]).or(Err(Error::Failed))?;
+        change.tls_serialize_detached().or(Err(Error::Failed))
+    }
 }
 
 #[cfg(test)]

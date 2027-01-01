@@ -1,5 +1,5 @@
 //! Knocking, and being let in.
-use side_door_core::{Chat, Error, Invite, Knock, Link, Waiting, MAX_NAME, MAX_TEXT};
+use side_door_core::{Chat, Error, Invite, Knock, Link, Opened, Waiting, MAX_FIRST, MAX_NAME};
 
 fn link(owner: &Invite) -> Link {
     Link::read(&owner.link("https://example.test").unwrap()).unwrap()
@@ -28,10 +28,12 @@ fn the_owner_sees_the_name_and_first_message() {
 #[test]
 fn approving_opens_the_chat_for_both() {
     let (mut owner, mut guest) = let_in();
-    let hi = guest.lock(b"thanks").unwrap();
-    assert_eq!(owner.open(&hi).unwrap(), b"thanks");
-    let hi = owner.lock(b"welcome").unwrap();
-    assert_eq!(guest.open(&hi).unwrap(), b"welcome");
+    for said in ["thanks", "welcome"] {
+        let (from, to) = if said == "thanks" { (&mut guest, &mut owner) } else { (&mut owner, &mut guest) };
+        let boxes = from.lock(said, 0).unwrap();
+        let Opened::Text(heard) = to.open(&boxes[0]).unwrap() else { panic!("not a message") };
+        assert_eq!(heard.text, said);
+    }
 }
 
 #[test]
@@ -56,8 +58,8 @@ fn a_bad_answer_keeps_the_guest_waiting() {
     // Another door's answer doesn't let anyone in here.
     assert_eq!(guest.open(&other).err(), Some(Error::Refused));
     // An ordinary message isn't a yes.
-    let message = owner.lock(b"hi").unwrap();
-    assert_eq!(guest.open(&message).err(), Some(Error::Refused));
+    let message = owner.lock("hi", 0).unwrap();
+    assert_eq!(guest.open(&message[0]).err(), Some(Error::Refused));
     assert!(guest.open(&answer).is_ok());
 }
 
@@ -112,9 +114,9 @@ fn two_halves_of_different_knocks_are_refused() {
 fn names_and_messages_have_limits() {
     let owner = Invite::new().unwrap();
     let knock = |name: &str, text: &str| link(&owner).knock(owner.keys(), name, text).err();
-    assert_eq!(knock(&"n".repeat(MAX_NAME), &"t".repeat(MAX_TEXT)), None);
+    assert_eq!(knock(&"n".repeat(MAX_NAME), &"t".repeat(MAX_FIRST)), None);
     assert_eq!(knock(&"n".repeat(MAX_NAME + 1), "hi"), Some(Error::TooLong));
-    assert_eq!(knock("Sam", &"t".repeat(MAX_TEXT + 1)), Some(Error::TooLong));
+    assert_eq!(knock("Sam", &"t".repeat(MAX_FIRST + 1)), Some(Error::TooLong));
     // Counted in bytes, so nothing is cut in half.
     assert_eq!(knock(&"é".repeat(MAX_NAME / 2 + 1), "hi"), Some(Error::TooLong));
 }

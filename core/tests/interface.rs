@@ -1,5 +1,5 @@
 //! What the rest of Side Door may rely on. Nothing here names the library.
-use side_door_core::{Chat, Error, Invite, Link, CHAT_VERSION};
+use side_door_core::{Chat, Error, Invite, Link, Opened, CHAT_VERSION};
 
 const SITE: &str = "https://example.test";
 
@@ -15,14 +15,34 @@ fn pair() -> (Chat, Chat) {
     (owner, guest.open(&answer).unwrap())
 }
 
+/// Locks one message that should need one box only.
+fn one(chat: &mut Chat, text: &str) -> Vec<u8> {
+    let mut boxes = chat.lock(text, 1_800_000_000).unwrap();
+    assert_eq!(boxes.len(), 1);
+    boxes.remove(0)
+}
+
+fn text(opened: Result<Opened, Error>) -> String {
+    match opened.unwrap() {
+        Opened::Text(message) => message.text,
+        other => panic!("not a message: {other:?}"),
+    }
+}
+
 #[test]
 fn two_sides_can_chat() {
     let (mut owner, mut guest) = pair();
     for i in 0..50u8 {
-        let locked = guest.lock(&[i]).unwrap();
-        assert_eq!(owner.open(&locked).unwrap(), [i]);
-        let locked = owner.lock(&[i, i]).unwrap();
-        assert_eq!(guest.open(&locked).unwrap(), [i, i]);
+        for guest_sends in [true, false] {
+            let (from, to) = if guest_sends { (&mut guest, &mut owner) } else { (&mut owner, &mut guest) };
+            let said = format!("message {i}");
+            let boxes = from.lock(&said, 1_800_000_000).unwrap();
+            let (last, before) = boxes.split_last().unwrap();
+            for locked in before {
+                assert_eq!(to.open(locked).unwrap(), Opened::NewKeys);
+            }
+            assert_eq!(text(to.open(last)), said);
+        }
     }
 }
 
@@ -39,7 +59,7 @@ fn everything_sent_starts_with_the_version() {
     let mut owner = Invite::new().unwrap();
     let (mut guest, knock) = link(&owner).knock(owner.keys(), "Sam", "hello").unwrap();
     let (_, answer) = owner.open(&knock).unwrap().approve().unwrap();
-    let message = guest.open(&answer).unwrap().lock(b"hi").unwrap();
+    let message = one(&mut guest.open(&answer).unwrap(), "hi");
     for sent in [owner.keys(), &knock, &answer, &message] {
         assert_eq!(sent[0], CHAT_VERSION);
     }
@@ -48,7 +68,7 @@ fn everything_sent_starts_with_the_version() {
 #[test]
 fn other_versions_are_refused() {
     let (mut owner, mut guest) = pair();
-    let good = guest.lock(b"hi").unwrap();
+    let good = one(&mut guest, "hi");
     let mut stranger = Invite::new().unwrap();
     let (_, knock) = link(&stranger).knock(stranger.keys(), "Sam", "hello").unwrap();
     for version in (0..=255u8).filter(|v| *v != CHAT_VERSION) {
@@ -63,7 +83,7 @@ fn other_versions_are_refused() {
     bad[0] = CHAT_VERSION + 1;
     assert_eq!(stranger.open(&bad).err(), Some(Error::WrongVersion));
     // The chat still works afterwards.
-    assert_eq!(owner.open(&good).unwrap(), b"hi");
+    assert_eq!(text(owner.open(&good)), "hi");
 }
 
 #[test]
@@ -76,13 +96,13 @@ fn a_knock_for_someone_else_is_refused() {
 #[test]
 fn changed_and_repeated_messages_are_refused() {
     let (mut owner, mut guest) = pair();
-    let good = guest.lock(b"hi").unwrap();
+    let good = one(&mut guest, "hi");
     for i in 1..good.len() {
         let mut bad = good.clone();
         bad[i] ^= 1;
         assert!(owner.open(&bad).is_err(), "changed byte {i} was accepted");
     }
-    assert_eq!(owner.open(&good).unwrap(), b"hi");
+    assert_eq!(text(owner.open(&good)), "hi");
     assert_eq!(owner.open(&good), Err(Error::Refused));
     assert_eq!(guest.open(&good), Err(Error::Refused));
 }
@@ -90,7 +110,7 @@ fn changed_and_repeated_messages_are_refused() {
 #[test]
 fn broken_input_gives_an_error_not_a_crash() {
     let (mut owner, mut guest) = pair();
-    let good = guest.lock(b"hi").unwrap();
+    let good = one(&mut guest, "hi");
     assert_eq!(owner.open(&[]), Err(Error::Broken));
     assert_eq!(owner.open(&[CHAT_VERSION]), Err(Error::Broken));
     for cut in 1..good.len() {
@@ -104,17 +124,17 @@ fn broken_input_gives_an_error_not_a_crash() {
     let mut other = Invite::new().unwrap();
     assert!(link(&other).knock(&junk, "Sam", "hello").is_err());
     assert!(other.open(&junk).is_err());
-    assert_eq!(owner.open(&good).unwrap(), b"hi");
+    assert_eq!(text(owner.open(&good)), "hi");
 }
 
 #[test]
 fn shuffled_messages_still_open() {
     // The library's own default loses most of these.
     let (mut owner, mut guest) = pair();
-    let mut sent: Vec<_> = (0..40u8).map(|i| (i, guest.lock(&[i]).unwrap())).collect();
+    let mut sent: Vec<_> = (0..40u8).map(|i| (i, one(&mut guest, &format!("{i}")))).collect();
     sent.reverse();
     for (i, locked) in sent {
-        assert_eq!(owner.open(&locked).unwrap(), [i]);
+        assert_eq!(text(owner.open(&locked)), format!("{i}"));
     }
 }
 

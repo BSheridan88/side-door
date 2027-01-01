@@ -1,5 +1,5 @@
 //! Links and the public keys the relay holds for them.
-use side_door_core::{Error, Invite, Link};
+use side_door_core::{Error, Invite, Link, Opened};
 
 const SITE: &str = "https://example.test";
 
@@ -80,8 +80,9 @@ fn a_bad_knock_does_not_use_up_the_link() {
     assert!(owner.open(&knock[..200]).is_err());
     let knock = owner.open(&knock).expect("the real knock still works");
     let (mut chat, answer) = knock.approve().unwrap();
-    let hello = guest.open(&answer).unwrap().lock(b"hi").unwrap();
-    assert_eq!(chat.open(&hello).unwrap(), b"hi");
+    let hello = guest.open(&answer).unwrap().lock("hi", 0).unwrap();
+    let Opened::Text(hello) = chat.open(&hello[0]).unwrap() else { panic!("not a message") };
+    assert_eq!(hello.text, "hi");
 }
 
 #[test]

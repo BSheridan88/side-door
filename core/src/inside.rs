@@ -1,11 +1,12 @@
 //! What goes inside a locked message. The first byte says what kind it is, so
 //! one kind can never pass for another.
 
-use crate::{link::Door, Error, MAX_NAME, MAX_TEXT};
+use crate::{link::Door, Error, MAX_FIRST, MAX_NAME, MAX_TEXT};
 
 const KNOCK: u8 = 1;
 const COME_IN: u8 = 2;
 const TEXT: u8 = 3;
+const NEW_KEYS: u8 = 4;
 
 /// Who a message is from and to, and at which door. The library ties these
 /// together as well. Saying it inside and checking it is a second lock against
@@ -57,16 +58,64 @@ pub fn read_come_in(between: &Between, bytes: &[u8]) -> Result<(), Error> {
     }
 }
 
-pub fn text(text: &[u8]) -> Vec<u8> {
-    [&[TEXT], text].concat()
+pub fn text(number: u64, time: u64, text: &str) -> Vec<u8> {
+    [&[TEXT], &number.to_be_bytes()[..], &time.to_be_bytes(), text.as_bytes()].concat()
 }
 
-pub fn read_text(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    bytes.strip_prefix(&[TEXT]).map(<[u8]>::to_vec).ok_or(Error::Refused)
+/// A key change, made by the library. It travels inside an ordinary locked
+/// message, because on its own the library labels it where the relay can see.
+pub fn new_keys(change: &[u8]) -> Vec<u8> {
+    [&[NEW_KEYS], change].concat()
+}
+
+/// What can arrive in an open chat.
+pub enum Inside<'a> {
+    Text { number: u64, time: u64, text: &'a str },
+    NewKeys(&'a [u8]),
+}
+
+pub fn read(bytes: &[u8]) -> Result<Inside<'_>, Error> {
+    match bytes.split_first() {
+        Some((&TEXT, rest)) => {
+            let (number, rest) = rest.split_first_chunk().ok_or(Error::Refused)?;
+            let (time, text) = rest.split_first_chunk().ok_or(Error::Refused)?;
+            if text.len() > MAX_TEXT {
+                return Err(Error::Refused);
+            }
+            Ok(Inside::Text {
+                number: u64::from_be_bytes(*number),
+                time: u64::from_be_bytes(*time),
+                text: std::str::from_utf8(text).or(Err(Error::Refused))?,
+            })
+        }
+        Some((&NEW_KEYS, change)) => Ok(Inside::NewKeys(change)),
+        _ => Err(Error::Refused),
+    }
+}
+
+/// Fills up to `size` bytes, so a locked message's length gives nothing away.
+pub fn pad(bytes: &[u8], size: usize) -> Result<Vec<u8>, Error> {
+    let length = u16::try_from(bytes.len()).or(Err(Error::TooLong))?;
+    let mut out = [&length.to_be_bytes(), bytes].concat();
+    if out.len() > size {
+        return Err(Error::TooLong);
+    }
+    out.resize(size, 0);
+    Ok(out)
+}
+
+pub fn unpad(bytes: &[u8]) -> Result<&[u8], Error> {
+    let (length, rest) = bytes.split_first_chunk().ok_or(Error::Refused)?;
+    let (inside, filler) =
+        rest.split_at_checked(u16::from_be_bytes(*length) as usize).ok_or(Error::Refused)?;
+    if filler.iter().any(|byte| *byte != 0) {
+        return Err(Error::Refused);
+    }
+    Ok(inside)
 }
 
 fn check(name: &str, text: &str) -> Result<(), Error> {
-    if name.len() > MAX_NAME || text.len() > MAX_TEXT {
+    if name.len() > MAX_NAME || text.len() > MAX_FIRST {
         return Err(Error::TooLong);
     }
     if name.chars().any(tricky) || name.chars().all(|c| c.is_whitespace() || joins(c)) {
